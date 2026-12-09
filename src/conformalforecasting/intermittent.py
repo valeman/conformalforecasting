@@ -457,6 +457,14 @@ def _fit_intermittent_family(
     else:
         raise ValueError(f"Unknown intermittent method: {method!r}")
 
+    # Obsolescence guard: prevent Croston/ADIDA from freezing p_cur near 1.0 over long trailing zero streaks
+    nz_y = np.flatnonzero(y > 0.0)
+    if len(nz_y) > 0:
+        trail_z = n - 1 - int(nz_y[-1])
+        if trail_z >= 4:
+            p_emp = float(np.mean(y[-min(n, 90) :] > 0.0))
+            p_cur = min(p_cur, max(p_emp, 0.002))
+
     phase_fac = _geb_phase_factors_nb(y, m, 18.0) if (use_geb_phase and m > 1) else np.ones(max(m, 1), dtype=np.float64)
     pt = np.empty(H, dtype=np.float64)
     for k in range(H):

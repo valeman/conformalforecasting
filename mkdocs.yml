@@ -1,0 +1,92 @@
+site_name: conformalforecasting
+site_description: Blazing-fast, distribution-free probabilistic time-series forecasting — 22 conformal statistical models replacing AutoETS, AutoARIMA, AutoTheta, AutoMFLES, AutoTBATS, and intermittent demand suites.
+site_url: https://valeman.github.io/conformalforecasting/
+repo_url: https://github.com/valeman/conformalforecasting
+repo_name: valeman/conformalforecasting
+edit_uri: edit/main/docs/
+docs_dir: docs
+
+theme:
+  name: material
+  features:
+    - navigation.instant
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.top
+    - navigation.indexes
+    - navigation.path
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.tabs.link
+  palette:
+    - scheme: default
+      primary: teal
+      accent: blue
+      toggle:
+        icon: material/brightness-7
+        name: Dark mode
+    - scheme: slate
+      primary: teal
+      accent: light blue
+      toggle:
+        icon: material/brightness-4
+        name: Light mode
+
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [src]
+          options:
+            docstring_style: numpy
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.details
+  - pymdownx.highlight
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+
+extra_javascript:
+  - javascripts/katex.js
+  - https://unpkg.com/katex@0/dist/katex.min.js
+  - https://unpkg.com/katex@0/dist/contrib/auto-render.min.js
+
+extra_css:
+  - https://unpkg.com/katex@0/dist/katex.min.css
+
+nav:
+  - Home: index.md
+  - Getting started: getting-started.md
+  - Models:
+      - Unified & Auto models:
+          - "ConformalAutoForecast": methods/auto-forecast.md
+          - "ConformalAutoARIMA": methods/auto-arima.md
+          - "ConformalAutoTheta": methods/auto-theta.md
+          - "ConformalAutoMFLES": methods/auto-mfles.md
+          - "ConformalAutoTBATS": methods/auto-tbats.md
+      - ETS & Decomposition:
+          - "ConformalETS Suite (11 models)": methods/ets-suite.md
+      - Intermittent Demand:
+          - "Intermittent Suite (6 models + Auto)": methods/intermittent.md
+      - Multi-Series Panels:
+          - "ConformalForecast Panel API": methods/panel.md
+  - Theory & Benchmarks:
+      - "Mathematical Foundations": theory.md
+      - "Benchmarks (30 Public Datasets)": benchmarks.md
+  - FAQ: faq.md
+  - API Reference: api.md

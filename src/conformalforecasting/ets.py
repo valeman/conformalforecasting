@@ -259,6 +259,208 @@ def _ets_filter_nb(y, m, err_t, tr_t, sea_t, alpha, beta, gamma, phi, huber_k, a
 
 
 @_njit(cache=True, error_model="numpy")
+def _stlf_loop_nb(full, m, s_idx_in, mu0):
+    n = len(full)
+    s_idx = s_idx_in.copy()
+    s_hat = np.empty(n, dtype=np.float64)
+    y_adj = np.empty(n, dtype=np.float64)
+    l_r = mu0
+    for t in range(n):
+        ph = t % m
+        s_hat[t] = s_idx[ph]
+        y_adj[t] = full[t] - s_hat[t]
+        if t >= m:
+            l_r = 0.15 * y_adj[t] + 0.85 * l_r
+            s_idx[ph] = 0.85 * s_idx[ph] + 0.15 * (full[t] - l_r)
+    return s_hat, y_adj
+
+
+@_njit(cache=True, error_model="numpy")
+def _phase_vol_loop_nb(eraw, m, flr, ph_sc_in):
+    n = len(eraw)
+    ph_sc = ph_sc_in.copy()
+    z_all = np.empty(n, dtype=np.float64)
+    s_all = np.empty(n + 1, dtype=np.float64)
+    for t in range(n):
+        ph = t % m
+        sc = ph_sc[ph] if ph_sc[ph] > flr else flr
+        s_all[t] = sc
+        zv = eraw[t] / sc
+        if zv > 20.0:
+            zv = 20.0
+        elif zv < -20.0:
+            zv = -20.0
+        z_all[t] = zv
+        ae = abs(eraw[t])
+        if ae > 4.0 * sc:
+            ae = 4.0 * sc
+        nv = 0.20 * ae + 0.80 * sc
+        ph_sc[ph] = nv if nv > flr else flr
+    return z_all, s_all
+
+
+@_njit(cache=True, error_model="numpy")
+def _seas_es_loop_nb(full, S):
+    n = len(full)
+    yhat = np.empty(n, dtype=np.float64)
+    ph_lvl = np.empty(S, dtype=np.float64)
+    for j in range(S):
+        ph_lvl[j] = full[j]
+    for t in range(n):
+        ph = t % S
+        yhat[t] = ph_lvl[ph]
+        if t >= S and np.isfinite(full[t]):
+            ph_lvl[ph] = 0.25 * full[t] + 0.75 * ph_lvl[ph]
+    return yhat
+
+
+@_njit(cache=True, error_model="numpy")
+def _ets_mar_prefix_nb(e_b, yhat_b, full, lags_arr, sd_e, n_p):
+    p = len(lags_arr) + 1
+    max_l = 1
+    for j in range(len(lags_arr)):
+        if lags_arr[j] > max_l:
+            max_l = lags_arr[j]
+    eye = np.eye(p, dtype=np.float64)
+    eye[0, 0] = 0.02
+    XtX = np.zeros((p, p), dtype=np.float64)
+    Xty = np.zeros(p, dtype=np.float64)
+    beta = np.zeros(p, dtype=np.float64)
+    feat = np.empty(p, dtype=np.float64)
+    feat[0] = 1.0
+    yhat = np.empty(n_p, dtype=np.float64)
+    e_corr = np.empty(n_p, dtype=np.float64)
+    n_s = 0
+    for t in range(n_p):
+        if t >= max_l and n_s >= p + 4:
+            for j in range(len(lags_arr)):
+                v = e_b[t - lags_arr[j]] / sd_e
+                if v > 10.0:
+                    v = 10.0
+                elif v < -10.0:
+                    v = -10.0
+                feat[j + 1] = v
+            dot_v = 0.0
+            for j in range(p):
+                dot_v += feat[j] * beta[j]
+            cap_a = 8.0 * sd_e
+            if dot_v > cap_a:
+                dot_v = cap_a
+            elif dot_v < -cap_a:
+                dot_v = -cap_a
+            adj = dot_v
+        else:
+            adj = 0.0
+        yhat[t] = yhat_b[t] + adj
+        e_corr[t] = full[t] - yhat[t]
+        if t >= max_l and np.isfinite(e_b[t]):
+            for j in range(len(lags_arr)):
+                v = e_b[t - lags_arr[j]] / sd_e
+                if v > 10.0:
+                    v = 10.0
+                elif v < -10.0:
+                    v = -10.0
+                feat[j + 1] = v
+            ev = e_b[t]
+            cap_e = 10.0 * sd_e
+            if ev > cap_e:
+                ev = cap_e
+            elif ev < -cap_e:
+                ev = -cap_e
+            for r in range(p):
+                Xty[r] = 0.995 * Xty[r] + feat[r] * ev
+                for c in range(p):
+                    XtX[r, c] = 0.995 * XtX[r, c] + feat[r] * feat[c]
+            n_s += 1
+            if n_s >= p + 4 and (n_s % 10 == 0 or t == n_p - 1):
+                A = XtX + 0.5 * eye
+                try:
+                    bn = np.linalg.solve(A, Xty)
+                    ok_b = True
+                    for j in range(p):
+                        if not np.isfinite(bn[j]):
+                            ok_b = False
+                            break
+                    if ok_b:
+                        beta = bn
+                except Exception:
+                    pass
+    return beta, n_s, yhat, e_corr
+
+
+@_njit(cache=True, error_model="numpy")
+def _tbats_prefix_nb(y_pre, S1, S2, K1, K2, mu0, sd0, flr, sc_init, lv):
+    n_p = len(y_pre)
+    p = 1 + 2 * K1 + 2 * K2 + 2
+    eye = np.eye(p, dtype=np.float64)
+    eye[0, 0] = 0.01
+    XtX = np.zeros((p, p), dtype=np.float64)
+    Xty = np.zeros(p, dtype=np.float64)
+    beta = np.zeros(p, dtype=np.float64)
+    beta[0] = mu0
+    sc = sc_init
+    zp = np.empty(n_p, dtype=np.float64)
+    nzp = 0
+    ns = 0
+    f = np.empty(p, dtype=np.float64)
+    for t in range(2, n_p):
+        f[0] = 1.0
+        pos = 1
+        for k in range(1, K1 + 1):
+            ang = 2.0 * math.pi * k * t / S1
+            f[pos] = math.sin(ang)
+            f[pos + 1] = math.cos(ang)
+            pos += 2
+        for k in range(1, K2 + 1):
+            ang = 2.0 * math.pi * k * t / S2
+            f[pos] = math.sin(ang)
+            f[pos + 1] = math.cos(ang)
+            pos += 2
+        v1 = (y_pre[t - 1] - mu0) / sd0
+        f[pos] = 10.0 if v1 > 10.0 else (-10.0 if v1 < -10.0 else v1)
+        v2 = (y_pre[t - 2] - mu0) / sd0
+        f[pos + 1] = 10.0 if v2 > 10.0 else (-10.0 if v2 < -10.0 else v2)
+        if ns >= p + 4:
+            jc = 12.0 * (sc if sc > sd0 else sd0)
+            dot_v = 0.0
+            for j in range(p):
+                dot_v += f[j] * beta[j]
+            lo_p = y_pre[t - 1] - jc
+            hi_p = y_pre[t - 1] + jc
+            pr = hi_p if dot_v > hi_p else (lo_p if dot_v < lo_p else dot_v)
+            r = y_pre[t] - pr
+            den = sc if sc > flr else flr
+            zv = r / den
+            zp[nzp] = 15.0 if zv > 15.0 else (-15.0 if zv < -15.0 else zv)
+            nzp += 1
+            ar = abs(r)
+            if ar > 4.0 * sc:
+                ar = 4.0 * sc
+            sc = lv * ar + (1.0 - lv) * sc
+        if abs(y_pre[t] - mu0) <= 15.0 * sd0:
+            yt = y_pre[t]
+            for r_i in range(p):
+                Xty[r_i] = 0.995 * Xty[r_i] + f[r_i] * yt
+                for c_i in range(p):
+                    XtX[r_i, c_i] = 0.995 * XtX[r_i, c_i] + f[r_i] * f[c_i]
+        ns += 1
+        if ns >= p + 4 and (ns % 12 == 0 or t == n_p - 1):
+            A = XtX + 0.5 * eye
+            try:
+                bn = np.linalg.solve(A, Xty)
+                ok_b = True
+                for j in range(p):
+                    if not np.isfinite(bn[j]):
+                        ok_b = False
+                        break
+                if ok_b:
+                    beta = bn
+            except Exception:
+                pass
+    return beta, sc, zp[:nzp]
+
+
+@_njit(cache=True, error_model="numpy")
 def _ets_fit_refined_nb(y, m, err_t, tr_t, sea_t, huber_k, use_ar):
     a_grid = np.array([0.03, 0.15, 0.40, 0.72, 0.96])
     b_grid = np.array([0.02, 0.15]) if tr_t > 0 else np.array([0.0])
@@ -834,16 +1036,7 @@ class _ETSExpert:
             for j in range(m):
                 s_idx[j] = 0.5 * (full[j] + full[m + j]) - mu0
             s_idx -= float(np.mean(s_idx))
-            s_hat = np.empty(len(full))
-            y_adj = np.empty(len(full))
-            l_r = mu0
-            for t in range(len(full)):
-                ph = t % m
-                s_hat[t] = s_idx[ph]
-                y_adj[t] = full[t] - s_hat[t]
-                if t >= m:
-                    l_r = 0.15 * y_adj[t] + 0.85 * l_r
-                    s_idx[ph] = 0.85 * s_idx[ph] + 0.15 * (full[t] - l_r)
+            s_hat, y_adj = _stlf_loop_nb(full, m, s_idx, mu0)
             yhat_a, eraw, _, _, _ = _ets_filter_nb(y_adj, 1, 0, 2, 0, ap, bp, 0.0, phip, 0.0, arp)
             yhat = yhat_a + s_hat
             flr = max(1e-12, 1e-10 * float(np.mean(np.abs(full[:n_p]))))
@@ -871,14 +1064,7 @@ class _ETSExpert:
                 vals = np.abs(eraw[m + ph : n_p : m])
                 if len(vals) >= 2:
                     ph_sc[ph] = max(0.7 * float(np.mean(vals[: min(6, len(vals))])) + 0.3 * g_sc, flr)
-            z_all = np.empty(len(full))
-            s_all = np.empty(len(full) + 1)
-            for t in range(len(full)):
-                ph = t % m
-                sc = max(ph_sc[ph], flr)
-                s_all[t] = sc
-                z_all[t] = float(np.clip(eraw[t] / sc, -20.0, 20.0))
-                ph_sc[ph] = max(0.20 * min(abs(eraw[t]), 4.0 * sc) + 0.80 * sc, flr)
+            z_all, s_all = _phase_vol_loop_nb(eraw, m, flr, ph_sc)
             qv = _safe_quantile(z_all[m:n_p][-400:], q_lv)
             mu_b = yhat[n_p : n_p + B]
             sc_b = s_all[n_p : n_p + B]
@@ -891,13 +1077,7 @@ class _ETSExpert:
         if self.kind == "seas_es":
             (S,) = self._params
             full = np.concatenate([y_pre, y_pad])
-            yhat = np.empty(len(full))
-            ph_lvl = np.array([float(y_pre[j]) for j in range(S)])
-            for t in range(len(full)):
-                ph = t % S
-                yhat[t] = ph_lvl[ph]
-                if t >= S and np.isfinite(full[t]):
-                    ph_lvl[ph] = 0.25 * float(full[t]) + 0.75 * ph_lvl[ph]
+            yhat = _seas_es_loop_nb(full, S)
             eraw = full - yhat
             flr = max(1e-12, 1e-10 * float(np.mean(np.abs(y_pre))))
             z_all, s_all = _vol_standardize(eraw[S:], 0.15, 4.0, 20.0, flr)
@@ -945,18 +1125,13 @@ class _ETSExpert:
             cached = getattr(self, "_mar_cache", None)
             if cached is not None and cached[0] == ckey:
                 _, beta, n_s, yhat_pre, e_corr_pre = cached
-                yhat[:n_p] = yhat_pre
-                e_corr[:n_p] = e_corr_pre
-                start_t = n_p
             else:
-                eye = np.eye(p)
-                eye[0, 0] = 0.02
-                XtX = np.zeros((p, p))
-                Xty = np.zeros(p)
-                beta = np.zeros(p)
-                n_s = 0
-                start_t = 0
-            for t in range(start_t, len(full)):
+                lags_arr = np.asarray(lags, dtype=np.int64)
+                beta, n_s, yhat_pre, e_corr_pre = _ets_mar_prefix_nb(e_b, yhat_b, full, lags_arr, sd_e, n_p)
+                self._mar_cache = (ckey, beta.copy(), n_s, yhat_pre.copy(), e_corr_pre.copy())
+            yhat[:n_p] = yhat_pre
+            e_corr[:n_p] = e_corr_pre
+            for t in range(n_p, len(full)):
                 if t >= max_l and n_s >= p + 4:
                     for j, lg in enumerate(lags):
                         feat[j + 1] = float(np.clip(e_b[t - lg] / sd_e, -10.0, 10.0))
@@ -965,21 +1140,6 @@ class _ETSExpert:
                     adj = 0.0
                 yhat[t] = yhat_b[t] + adj
                 e_corr[t] = float(full[t]) - yhat[t]
-                if t < n_p and t >= max_l and np.isfinite(e_b[t]):
-                    for j, lg in enumerate(lags):
-                        feat[j + 1] = float(np.clip(e_b[t - lg] / sd_e, -10.0, 10.0))
-                    XtX = 0.995 * XtX + np.outer(feat, feat)
-                    Xty = 0.995 * Xty + feat * float(np.clip(e_b[t], -10.0 * sd_e, 10.0 * sd_e))
-                    n_s += 1
-                    if n_s >= p + 4 and (n_s % 10 == 0 or t == n_p - 1):
-                        try:
-                            bn = np.linalg.solve(XtX + 0.5 * eye, Xty)
-                            if np.all(np.isfinite(bn)):
-                                beta = bn
-                        except Exception:
-                            pass
-            if start_t == 0:
-                self._mar_cache = (ckey, beta.copy(), n_s, yhat[:n_p].copy(), e_corr[:n_p].copy())
             z_all, s_all = _vol_standardize(e_corr, lam_v, 4.0, 20.0, flr)
             qv = _safe_quantile(z_all[max_l:n_p][-400:], q_lv)
             mu_b = yhat[n_p : n_p + B]
@@ -1045,35 +1205,9 @@ class _ETSExpert:
             if cached is not None and cached[0] == ckey:
                 _, beta, sc, zp_arr = cached
             else:
-                eye = np.eye(p)
-                eye[0, 0] = 0.01
-                XtX = np.zeros((p, p))
-                Xty = np.zeros(p)
-                beta = np.zeros(p)
-                beta[0] = mu0
-                sc = max(float(np.mean(np.abs(np.diff(y_pre[: min(120, n_p)])))), flr)
-                zp: list[float] = []
-                ns = 0
-                for t in range(2, n_p):
-                    f = _ft(t, float(y_pre[t - 1]), float(y_pre[t - 2]))
-                    if ns >= p + 4:
-                        jc = 12.0 * max(sc, sd0)
-                        pr = float(np.clip(np.dot(f, beta), y_pre[t - 1] - jc, y_pre[t - 1] + jc))
-                        r = float(y_pre[t]) - pr
-                        zp.append(float(np.clip(r / max(sc, flr), -15.0, 15.0)))
-                        sc = lv * min(abs(r), 4.0 * sc) + (1.0 - lv) * sc
-                    if abs(y_pre[t] - mu0) <= 15.0 * sd0:
-                        XtX = 0.995 * XtX + np.outer(f, f)
-                        Xty = 0.995 * Xty + f * float(y_pre[t])
-                    ns += 1
-                    if ns >= p + 4 and (ns % 12 == 0 or t == n_p - 1):
-                        try:
-                            bn = np.linalg.solve(XtX + 0.5 * eye, Xty)
-                            if np.all(np.isfinite(bn)):
-                                beta = bn
-                        except Exception:
-                            pass
-                zp_arr = np.asarray(zp[-400:]) if zp else np.zeros(4)
+                sc_init = max(float(np.mean(np.abs(np.diff(y_pre[: min(120, n_p)])))), flr)
+                beta, sc, zp_raw = _tbats_prefix_nb(y_pre, S1, S2, K1, K2, mu0, sd0, flr, sc_init, lv)
+                zp_arr = zp_raw[-400:] if len(zp_raw) > 0 else np.zeros(4)
                 self._tbats_cache = (ckey, beta.copy(), sc, zp_arr)
             qv = _safe_quantile(zp_arr, q_lv)
             lo = np.empty((A, B))

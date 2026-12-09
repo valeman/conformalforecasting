@@ -1,0 +1,49 @@
+# conformalforecasting
+
+> Blazing-fast, distribution-free probabilistic time-series forecasting — 22 conformal statistical models replacing AutoETS, AutoARIMA, AutoTheta, AutoMFLES, AutoTBATS, MSTL, and intermittent demand suites with pure NumPy as the sole hard dependency.
+
+- Documentation: https://valeman.github.io/conformalforecasting/
+- PyPI: https://pypi.org/project/conformalforecasting/
+- Source: https://github.com/valeman/conformalforecasting
+- License: MIT
+
+## Install
+
+```bash
+pip install "conformalforecasting[fast]"   # recommended (NumPy + Numba)
+pip install "conformalforecasting[all]"    # NumPy + Numba + pandas panel support
+pip install conformalforecasting           # pure NumPy only
+```
+
+## Public API (26 exports)
+
+- **Panel runner & outputs:** `ConformalForecast` (accepts dict `{uid: array}`, 2D `np.ndarray`, or tidy `pandas.DataFrame` with `unique_id`, `ds`, `y`), `ForecastResult`, `UnivariateResult`.
+- **Unified & Auto Statistical (5 models):** `ConformalAutoForecast` (5-family robust ensemble: TBATS + MFLES + Theta + ARIMA + FastETS + Conformal Hurdle + exogenous `X`/`X_future`), `ConformalAutoARIMA`, `ConformalAutoTheta`, `ConformalAutoMFLES`, `ConformalAutoTBATS`.
+- **Complete Hyndman ETS & Decomposition Suite (11 models):** `ConformalAutoETS`, `ConformalSES`, `ConformalHolt`, `ConformalDampedHolt`, `ConformalHoltWinters`, `ConformalMultHoltWinters`, `ConformalSTLF`, `ConformalMSTL`, `ConformalTheta`, `ConformalTBATS`, `ConformalTSB`.
+- **Complete Intermittent Demand Suite (6 models + Auto):** `ConformalCrostonClassic`, `ConformalCrostonOptimized`, `ConformalCrostonSBA`, `ConformalADIDA`, `ConformalIMAPA`, `ConformalAutoIntermittent`.
+
+## Usage Pattern
+
+```python
+from conformalforecasting import ConformalAutoForecast, ConformalForecast
+
+# Single series
+fc = ConformalAutoForecast(season_length=12).fit(y).forecast(h=12, level=[80, 90, 95])
+point, q_grid = ConformalAutoForecast(season_length=12).fit(y).forecast_quantiles(h=12, quantiles=(0.05, 0.5, 0.95))
+
+# Multi-series panel
+cf = ConformalForecast(models=[ConformalAutoForecast(season_length=12)], freq="MS", n_jobs=4)
+preds = cf.forecast(df, h=12, level=[80, 90, 95])
+```
+
+## Key Pages
+
+- Getting Started: https://valeman.github.io/conformalforecasting/getting-started/
+- ConformalAutoForecast: https://valeman.github.io/conformalforecasting/methods/auto-forecast/
+- ConformalAutoARIMA: https://valeman.github.io/conformalforecasting/methods/auto-arima/
+- ConformalETS Suite: https://valeman.github.io/conformalforecasting/methods/ets-suite/
+- Intermittent Suite: https://valeman.github.io/conformalforecasting/methods/intermittent/
+- Panel API: https://valeman.github.io/conformalforecasting/methods/panel/
+- Mathematical Foundations: https://valeman.github.io/conformalforecasting/theory/
+- Benchmarks (30 Public Datasets): https://valeman.github.io/conformalforecasting/benchmarks/
+- API Reference: https://valeman.github.io/conformalforecasting/api/

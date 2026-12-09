@@ -5,13 +5,14 @@
 **Blazing-Fast, Distribution-Free Probabilistic Time-Series Forecasting**
 
 [![PyPI version](https://img.shields.io/pypi/v/conformalforecasting.svg?color=0072B2)](https://pypi.org/project/conformalforecasting/)
+[![Docs](https://img.shields.io/badge/Docs-GitHub%20Pages-009E73.svg)](https://valeman.github.io/conformalforecasting/)
 [![Python 3.10–3.14](https://img.shields.io/pypi/pyversions/conformalforecasting.svg)](https://pypi.org/project/conformalforecasting/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-009E73.svg)](LICENSE)
 [![CI](https://github.com/valeman/conformalforecasting/actions/workflows/tests.yml/badge.svg)](https://github.com/valeman/conformalforecasting/actions/workflows/tests.yml)
 
 **22 distribution-free conformal statistical forecasters — replacing AutoETS, AutoARIMA, AutoTheta, AutoMFLES, AutoTBATS, MSTL, and intermittent demand suites with pure NumPy as the sole hard dependency.**
 
-*100×–1,720× faster · 0.0% failures across 30 public datasets · 0.00% quantile crossings · Exact empirical coverage*
+*100×–1,720× faster · 0.0% failures across 30 public datasets · 0.00% quantile crossings · Exact empirical coverage · [Read the Docs →](https://valeman.github.io/conformalforecasting/)*
 
 <br>
 
@@ -122,21 +123,21 @@ point, q_grid = model.forecast_quantiles(
 
 Evaluated blind across **312 completely untouched held-out test series** spanning **29 real-world public datasets** (Monash Forecasting Archive + ETT/LTSF across 9 domains and 7 frequencies from half-hourly to yearly; 15 s/series budget vs. `statsforecast 2.1.1`):
 
-| Model | Completed | Fail % | Med MASE | Med sPL9 | Med sWIS | Cov90 (target 90%) | Cov95 (target 95%) | Friedman sWIS Rank |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **ConformalAutoForecast** | **312 / 312** | **0.0%** | 0.7853 | **0.1372** | **0.3423** | **89.9%** | **93.3%** | **#2 (3.788)** |
-| **ConformalAutoARIMA** | **312 / 312** | **0.0%** | 0.7706 | 0.1412 | 0.3474 | **90.9%** | **93.4%** | **#1 (3.775)** |
-| **ConformalAutoTBATS** | **312 / 312** | **0.0%** | **0.7472** | 0.1422 | 0.3454 | **89.2%** | 92.9% | **#3 (4.003)** |
-| ConformalAutoTheta | **312 / 312** | **0.0%** | 0.8478 | 0.1460 | 0.3622 | 87.3% | 91.3% | #5 (4.567) |
-| ConformalAutoMFLES | **312 / 312** | **0.0%** | 0.8285 | 0.1431 | 0.3576 | 84.5% | 89.0% | #6 (4.629) |
-| `sf.AutoETS` | 308 / 312 | 1.3% | 0.8028 | 0.1381 | 0.3453 | 87.2% | 90.4% | #4 (4.342) |
-| `sf.AutoTheta` | 311 / 312 | 0.3% | 0.8393 | 0.1475 | 0.3681 | 84.6% | 88.0% | #7 (4.668) |
-| `sf.SeasonalNaive` | 312 / 312 | 0.0% | 1.0525 | 0.1689 | 0.4224 | 85.1% | 89.1% | #8 (6.228) |
-| `sf.AutoARIMA`\* | 145 / 312 | **53.5%** | 0.7773\* | 0.1323\* | 0.3295\* | 81.2%\* | 86.4%\* | — |
-| `sf.AutoMFLES`\* | 112 / 312 | **64.1%** | 1.0051\* | 0.1577\* | 0.3826\* | 77.1%\* | 79.4%\* | — |
-| `sf.AutoTBATS`\* | 92 / 312 | **70.5%** | 0.7594\* | 0.1249\* | 0.3124\* | 83.4%\* | 87.3%\* | — |
+| Model | Completed | Fail % | Med MASE | Med sPL9 | Med sWIS | Cov90 (target 90%) | Cov95 (target 95%) | Mean ms | Friedman sWIS Rank |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **ConformalAutoForecast** | **312 / 312** | **0.0%** | **0.7524** | **0.1350** | **0.3336** | **91.1%** | **93.7%** | **245.8** | **#1 (3.445)** |
+| **ConformalAutoARIMA** | **312 / 312** | **0.0%** | 0.7642 | 0.1377 | 0.3395 | **90.7%** | **93.2%** | **59.5** | **#2 (3.611)** |
+| **ConformalAutoTBATS** | **312 / 312** | **0.0%** | 0.7560 | 0.1354 | 0.3340 | **88.2%** | 91.9% | **54.7** | **#3 (3.870)** |
+| `sf.AutoETS` | 308 / 312 | 1.3% | 0.8028 | 0.1381 | 0.3453 | 87.2% | 90.4% | 3,079.5 | #4 (4.401) |
+| ConformalAutoTheta | **312 / 312** | **0.0%** | 0.8445 | 0.1440 | 0.3576 | 87.3% | 90.9% | **36.6** | #5 (4.492) |
+| `sf.AutoTheta` | 311 / 312 | 0.3% | 0.8393 | 0.1475 | 0.3681 | 84.6% | 88.0% | 1,087.2 | #6 (4.710) |
+| ConformalAutoMFLES | **312 / 312** | **0.0%** | 0.8277 | 0.1584 | 0.3933 | 86.5% | 90.1% | **85.8** | #7 (5.137) |
+| `sf.SeasonalNaive` | 312 / 312 | 0.0% | 1.0525 | 0.1689 | 0.4224 | 85.1% | 89.1% | 11.1 | #8 (6.336) |
+| `sf.AutoARIMA`\* | 145 / 312 | **53.5%** | 0.7773\* | 0.1323\* | 0.3295\* | 81.2%\* | 86.4%\* | 5,636.2 | — |
+| `sf.AutoMFLES`\* | 112 / 312 | **64.1%** | 1.0051\* | 0.1577\* | 0.3826\* | 77.1%\* | 79.4%\* | 3,463.1 | — |
+| `sf.AutoTBATS`\* | 92 / 312 | **70.5%** | 0.7594\* | 0.1249\* | 0.3124\* | 83.4%\* | 87.3%\* | 8,669.8 | — |
 
-*\*Survivorship-biased subset (excludes the 53.5%–70.5% harder series where these baselines failed or timed out). Exact midrank Friedman test on N = 307 common series: χ² = 225.42, p = 4.65 × 10⁻⁴⁵, Nemenyi CD₀.₀₅ = 0.599. On strict paired Wilcoxon intersections, `ConformalAutoForecast` and `ConformalAutoARIMA` each beat `sf.AutoETS` on **20 / 29 datasets** (p = 0.036 and p = 0.021), and `ConformalAutoForecast` beats `sf.AutoTheta` (p = 5.1 × 10⁻⁷) and `sf.SeasonalNaive` (26 / 29 datasets, p = 8.7 × 10⁻²¹).*
+*\*Survivorship-biased subset (excludes the 53.5%–70.5% harder series where these baselines failed or timed out). Exact midrank Friedman test on N = 307 common series: sWIS χ² = 318.36, p = 7.24 × 10⁻⁶⁵, Nemenyi CD₀.₀₅ = 0.599 — **#1 `ConformalAutoForecast` (3.445)** and **#2 `ConformalAutoARIMA` (3.611)** both beat **#4 `sf.AutoETS` (4.401)** by more than CD₀.₀₅, and sweep #1–#3 on sPL9 and MASE as well. On strict paired Wilcoxon intersections, `ConformalAutoForecast` beats `sf.AutoETS` on **20 / 29 datasets** (61.0% sWIS win, p = 5.5 × 10⁻⁵; 55.8% MASE win, p = 0.014; 12.5× faster; non-flat N = 292 gm_sWIS = 0.9084, p = 1.8 × 10⁻³), `sf.AutoTheta` (22 / 29 datasets, p = 3.5 × 10⁻¹⁰), and `sf.SeasonalNaive` (28 / 29 datasets, p = 3.3 × 10⁻²⁸).*
 
 ---
 
@@ -203,7 +204,7 @@ On 1,000 stratified official M5 Level-12 intermittent Walmart SKUs (H = 28, 9 qu
   title   = {ConformalForecasting: Blazing-Fast Distribution-Free Probabilistic Time-Series Forecasting},
   year    = {2026},
   url     = {https://github.com/valeman/conformalforecasting},
-  version = {0.1.0}
+  version = {0.2.0}
 }
 ```
 

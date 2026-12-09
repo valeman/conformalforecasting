@@ -222,6 +222,19 @@ def test_panel_api_dict_numpy_and_pandas():
     np.testing.assert_allclose(out_df["ConformalAutoForecast"].to_numpy(), out_df2["ConformalAutoForecast"].to_numpy())
 
 
+def test_wave4_scale_invariance_and_flat_plateau():
+    # Scale invariance across [1e-6, 1e20] and flat-plateau handling
+    y_sc = _seasonal_series(72, m=12, seed=5)
+    r1 = ConformalAutoForecast(season_length=12).fit(y_sc).forecast(6, level=90)
+    r_big = ConformalAutoForecast(season_length=12).fit(y_sc * 1e18).forecast(6, level=90)
+    assert np.all(np.isfinite(r_big.predictions)) and np.all(np.isfinite(r_big.intervals))
+    assert np.max(np.abs(r_big.predictions / 1e18 - r1.predictions)) / np.mean(np.abs(y_sc)) < 1e-2
+
+    y_flat = np.concatenate([np.linspace(10.0, 50.0, 40), np.full(16, 50.0)])
+    r_fl = ConformalAutoForecast(season_length=12).fit(y_flat).forecast(6, level=90)
+    np.testing.assert_allclose(r_fl.predictions, 50.0)
+
+
 def test_public_exports_version():
-    assert cf.__version__ == "0.1.0"
+    assert cf.__version__ == "0.2.0"
     assert len(cf.__all__) == 26

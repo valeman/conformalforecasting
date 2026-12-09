@@ -230,6 +230,31 @@ def _boxcox_fwd_nb(y, lam):
     return out
 
 
+def _allow_log_transform(y: np.ndarray) -> bool:
+    ymin = float(np.min(y))
+    if ymin <= 0.0:
+        return False
+    ymax = float(np.max(y))
+    return (ymax / ymin) <= 5000.0
+
+
+def _adjust_qs_finite(qs: np.ndarray, n_rec: int) -> np.ndarray:
+    """Finite-sample conformal quantile adjustment for small origin counts."""
+    if n_rec >= 120:
+        return qs
+    fac = float(n_rec + 1) / max(float(n_rec), 1.0)
+    out = np.empty_like(qs)
+    for i in range(len(qs)):
+        tau = float(qs[i])
+        if tau > 0.5:
+            out[i] = min(0.999, tau * fac)
+        elif tau < 0.5:
+            out[i] = max(0.001, 1.0 - (1.0 - tau) * fac)
+        else:
+            out[i] = 0.5
+    return out
+
+
 def _boxcox_inv_arr(z: np.ndarray, lam: float) -> np.ndarray:
     if abs(lam) < 1e-6:
         return np.exp(np.clip(z, -15.0, 20.0))
@@ -278,7 +303,7 @@ def _conformal_hurdle_ensemble(
         trail_z = len(y) - 1 - int(nz[-1])
         mean_idi = (len(y) - int(nz[0])) / max(len(nz), 1)
         if trail_z >= max(10, int(2.5 * mean_idi)):
-            w_tsb = 0.80
+            w_tsb = 0.90
     w_rem = 1.0 - w_tsb
     pt = np.maximum(0.55 * w_rem * p1 + w_tsb * p2 + 0.45 * w_rem * p3, 0.0)
     Q = np.sort(np.maximum(0.50 * w_rem * q1 + w_tsb * q2 + 0.50 * w_rem * q3, 0.0), axis=1)
@@ -339,7 +364,7 @@ def _damped_holt_short_conformal(
             Q = np.maximum(Q, 0.0)
         return np.full(H, max(mu, 0.0) if pos else mu), np.sort(Q, axis=1)
 
-    strict_pos = float(np.min(y)) > 0.0
+    strict_pos = _allow_log_transform(y)
     lams = (1.0, 0.0) if strict_pos else (1.0,)
     t_warm = max(4, min(8, n // 4))
     cands = []
@@ -349,11 +374,12 @@ def _damped_holt_short_conformal(
         x0 = np.arange(k0, dtype=np.float64)
         b_init = float(np.polyfit(x0, yw[:k0], 1)[0]) if k0 >= 2 else 0.0
         l_init = float(yw[0])
-        ymax_l = float(np.max(yw)) + 2.5 * max(float(np.ptp(yw)), 0.5)
-        ymin_l = float(np.min(yw)) - 2.5 * max(float(np.ptp(yw)), 0.5)
+        ymax_l = float(np.max(yw)) + 2.0 * max(float(np.ptp(yw)), 0.5)
+        ymin_l = float(np.min(yw)) - 2.0 * max(float(np.ptp(yw)), 0.5)
+        phi_grid = (0.80, 0.90, 0.96) if lam == 0.0 else (0.80, 0.92, 0.98, 1.00)
         for alpha in (0.35, 0.65, 0.90):
-            for beta in (0.05, 0.25, 0.50):
-                for phi in (0.80, 0.92, 0.98, 1.00):
+            for beta in (0.0, 0.05, 0.25, 0.50):
+                for phi in ((1.0,) if beta == 0.0 else phi_grid):
                     f_out, e1, r_mat, ri = _holt_short_pass_nb(yw, l_init, b_init, alpha, beta, phi, H, t_warm)
                     if lam == 0.0:
                         f_out = np.clip(f_out, ymin_l, ymax_l)
@@ -443,15 +469,22 @@ def _aggregate_conformal_experts(
     for f_out, z_mat, f_mat, sc_hist, n_rec, sc_last, t_rec_start, lam, is_mult in experts:
         if n_rec < 16 or not np.all(np.isfinite(f_out)):
             continue
+        z_cap = 12.0 if abs(lam - 1.0) > 1e-6 else 18.0
+        z_clean = np.clip(z_mat[:n_rec], -z_cap, z_cap)
+        qs_eff = _adjust_qs_finite(qs, n_rec)
         if rho_center < 1.0:
-            qv_all = _col_quantiles_recency_geb_nb(z_mat, n_rec, qs, rho_center, tail_blend)
+            qv_all = _col_quantiles_recency_geb_nb(z_clean, n_rec, qs_eff, rho_center, tail_blend)
         else:
-            qv_all = _col_quantiles_nb(z_mat, n_rec, qs)
+            qv_all = _col_quantiles_nb(z_clean, n_rec, qs_eff)
         mult_out = np.maximum(np.abs(f_out), 1e-6) if is_mult else np.full(H, sc_last)
         q_exp = f_out[:, None] + mult_out[:, None] * qv_all
         if abs(lam - 1.0) > 1e-6:
-            q_exp = _boxcox_inv_arr(q_exp, lam)
-            pt_raw = _boxcox_inv_arr(f_out, lam)
+            yw_ref = _boxcox_fwd_nb(y, lam)
+            yw_span = max(float(np.ptp(yw_ref)), 0.5)
+            lo_b = float(np.min(yw_ref)) - 2.0 * yw_span
+            hi_b = float(np.max(yw_ref)) + 2.0 * yw_span
+            q_exp = _boxcox_inv_arr(np.clip(q_exp, lo_b, hi_b), lam)
+            pt_raw = _boxcox_inv_arr(np.clip(f_out, lo_b, hi_b), lam)
         else:
             pt_raw = f_out.copy()
         if pos:
@@ -463,17 +496,18 @@ def _aggregate_conformal_experts(
         cv_n = min(max(n_rec // 3, 6), 42)
         if n_rec - cv_n < 8:
             continue
+        qs_cv = _adjust_qs_finite(qs, n_rec - cv_n)
         if rho_center < 1.0:
-            q_tr_all = _col_quantiles_recency_geb_nb(z_mat, n_rec - cv_n, qs, rho_center, tail_blend)
+            q_tr_all = _col_quantiles_recency_geb_nb(z_clean, n_rec - cv_n, qs_cv, rho_center, tail_blend)
         else:
-            q_tr_all = _col_quantiles_nb(z_mat, n_rec - cv_n, qs)
+            q_tr_all = _col_quantiles_nb(z_clean, n_rec - cv_n, qs_cv)
         f_val = f_mat[n_rec - cv_n : n_rec]
         m_val = np.maximum(np.abs(f_val), 1e-6) if is_mult else sc_hist[n_rec - cv_n : n_rec, None]
         q_val = f_val[:, :, None] + m_val[:, :, None] * q_tr_all[None, :, :]
         p_val = f_val
         if abs(lam - 1.0) > 1e-6:
-            q_val = _boxcox_inv_arr(q_val, lam)
-            p_val = _boxcox_inv_arr(p_val, lam)
+            q_val = _boxcox_inv_arr(np.clip(q_val, lo_b, hi_b), lam)
+            p_val = _boxcox_inv_arr(np.clip(p_val, lo_b, hi_b), lam)
         if pos:
             q_val = np.maximum(q_val, 0.0)
             p_val = np.maximum(p_val, 0.0)
@@ -570,7 +604,7 @@ def _airline_css_ms_nb(y, m, d, D, phi1, th1, Th1, drift_flag, huber_k, H, use_s
     for t in range(n):
         run_mad = (run_ad / t) if t > 0 else sc_e
         nz_mean = (nz_sum / nz_cnt) if nz_cnt > 0 else 1.0
-        sc_floor = max(0.35 * run_mad, 0.10 * nz_mean, 1e-3)
+        sc_floor = max(0.25 * run_mad, 1e-3 * nz_mean, 1e-4)
         sc_huber = sc_e if sc_e > sc_floor else sc_floor
         sc_cur = sc_huber if use_scale else 1.0
 
@@ -631,7 +665,7 @@ def _airline_css_ms_nb(y, m, d, D, phi1, th1, Th1, drift_flag, huber_k, H, use_s
 
     run_mad = (run_ad / n) if n > 0 else sc_e
     nz_mean = (nz_sum / nz_cnt) if nz_cnt > 0 else 1.0
-    sc_floor = max(0.35 * run_mad, 0.10 * nz_mean, 1e-3)
+    sc_floor = max(0.25 * run_mad, 1e-3 * nz_mean, 1e-4)
     sc_last = (sc_e if sc_e > sc_floor else sc_floor) if use_scale else 1.0
 
     f_out = np.empty(H, dtype=np.float64)
@@ -907,7 +941,7 @@ def _sarima_hr_ms_nb(y, m, d, D, p, q, P, Q, include_const, ridge_lam, huber_k, 
     for t in range(n):
         run_mad = (run_ad / t) if t > 0 else sc_e
         nz_mean = (nz_sum / nz_cnt) if nz_cnt > 0 else 1.0
-        sc_floor = max(0.35 * run_mad, 0.10 * nz_mean, 1e-3)
+        sc_floor = max(0.25 * run_mad, 1e-3 * nz_mean, 1e-4)
         sc_huber = sc_e if sc_e > sc_floor else sc_floor
         sc_cur = sc_huber if use_scale else 1.0
 
@@ -971,7 +1005,7 @@ def _sarima_hr_ms_nb(y, m, d, D, p, q, P, Q, include_const, ridge_lam, huber_k, 
 
     run_mad = (run_ad / n) if n > 0 else sc_e
     nz_mean = (nz_sum / nz_cnt) if nz_cnt > 0 else 1.0
-    sc_floor = max(0.35 * run_mad, 0.10 * nz_mean, 1e-3)
+    sc_floor = max(0.25 * run_mad, 1e-3 * nz_mean, 1e-4)
     sc_last = (sc_e if sc_e > sc_floor else sc_floor) if use_scale else 1.0
 
     f_out = np.empty(H, dtype=np.float64)
@@ -1013,7 +1047,7 @@ def _run_autoarima_quantiles(y_raw: np.ndarray, H: int, m: int, qs: np.ndarray, 
         return _damped_holt_short_conformal(y, H, qs, float(np.min(y)) >= 0.0)
 
     pos = float(np.min(y)) >= 0.0
-    strict_pos = float(np.min(y)) > 0.0
+    strict_pos = _allow_log_transform(y)
     is_int = _is_intermittent_series(y, thr=0.15)
     use_scale = not is_int
 
@@ -1155,7 +1189,7 @@ def _theta_ms_core_nb(y, m, sea_mode, theta, dynamic, alpha, phi, huber_k, H, us
 
         run_mad = (run_ad / t) if t > 0 else sc_e
         nz_mean = (nz_sum / nz_cnt) if nz_cnt > 0 else 1.0
-        sc_floor = max(0.35 * run_mad, 0.10 * nz_mean, 1e-3)
+        sc_floor = max(0.25 * run_mad, 1e-3 * nz_mean, 1e-4)
         sc_huber = sc_e if sc_e > sc_floor else sc_floor
         sc_cur = sc_huber if use_scale else 1.0
 
@@ -1236,7 +1270,7 @@ def _theta_ms_core_nb(y, m, sea_mode, theta, dynamic, alpha, phi, huber_k, H, us
 
     run_mad = (run_ad / n) if n > 0 else sc_e
     nz_mean = (nz_sum / nz_cnt) if nz_cnt > 0 else 1.0
-    sc_floor = max(0.35 * run_mad, 0.10 * nz_mean, 1e-3)
+    sc_floor = max(0.25 * run_mad, 1e-3 * nz_mean, 1e-4)
     sc_last = (sc_e if sc_e > sc_floor else sc_floor) if use_scale else 1.0
 
     base_lag = (1.0 - pow_a) / max(alpha, 1e-4)
@@ -1278,7 +1312,7 @@ def _run_autotheta_quantiles(y_raw: np.ndarray, H: int, m: int, qs: np.ndarray, 
         return _damped_holt_short_conformal(y, H, qs, float(np.min(y)) >= 0.0)
 
     pos = float(np.min(y)) >= 0.0
-    strict_pos = float(np.min(y)) > 0.0
+    strict_pos = _allow_log_transform(y)
     use_scale = not _is_intermittent_series(y, thr=0.15)
 
     specs: list[tuple[int, bool, float, float, float]] = [
@@ -1560,7 +1594,7 @@ def _mfles_backtest_ms_nb(y, periods, K_arr, trend_mode, ridge_lam, ses_alpha, H
             for j in range(st_r, t0):
                 rad += abs(y_sub[j] - y_sub[j - 1])
             loc_mad = rad / max(t0 - st_r, 1)
-            sc_cur = max(loc_mad, 0.35 * rmad, 0.10 * nzm, 1e-3)
+            sc_cur = max(loc_mad, 0.35 * rmad, 0.02 * nzm, 1e-3)
         else:
             sc_cur = 1.0
         fk = _mfles_fit_predict_nb(y_sub, periods, K_arr, trend_mode, ridge_lam, ses_alpha, H)
@@ -1588,7 +1622,7 @@ def _mfles_backtest_ms_nb(y, periods, K_arr, trend_mode, ridge_lam, ses_alpha, H
         for j in range(st_r, n):
             rad += abs(y[j] - y[j - 1])
         loc_mad = rad / max(n - st_r, 1)
-        sc_last = max(loc_mad, 0.35 * rmad, 0.10 * nzm, 1e-3)
+        sc_last = max(loc_mad, 0.35 * rmad, 0.02 * nzm, 1e-3)
     else:
         sc_last = 1.0
 
@@ -1619,7 +1653,7 @@ def _run_automfles_quantiles(
         return _damped_holt_short_conformal(y, H, qs, float(np.min(y)) >= 0.0)
 
     pos = float(np.min(y)) >= 0.0
-    strict_pos = float(np.min(y)) > 0.0
+    strict_pos = _allow_log_transform(y)
     use_scale = not _is_intermittent_series(y, thr=0.15)
 
     k_lo = np.array([min(3, int(p) // 2) if int(p) >= 2 else 0 for p in periods], dtype=np.int64)
@@ -1654,11 +1688,18 @@ def _run_automfles_quantiles(
         )
         if not ok or n_rec < 12 or not np.all(np.isfinite(f_out)):
             continue
-        qv_all = _col_quantiles_nb(z_mat, n_rec, qs)
+        z_cap = 12.0 if abs(lam - 1.0) > 1e-6 else 18.0
+        z_clean = np.clip(z_mat[:n_rec], -z_cap, z_cap)
+        qs_eff = _adjust_qs_finite(qs, n_rec)
+        # MFLES backtests use <=48 strided origins; exact finite-sample conformal quantiles without double inflation
+        qv_all = _col_quantiles_nb(z_clean, n_rec, qs_eff)
         q_exp = f_out[:, None] + sc_last * qv_all
         if abs(lam - 1.0) > 1e-6:
-            q_exp = _boxcox_inv_arr(q_exp, lam)
-            pt_raw = _boxcox_inv_arr(f_out, lam)
+            yw_span = max(float(np.ptp(yw)), 0.5)
+            lo_b = float(np.min(yw)) - 2.0 * yw_span
+            hi_b = float(np.max(yw)) + 2.0 * yw_span
+            q_exp = _boxcox_inv_arr(np.clip(q_exp, lo_b, hi_b), lam)
+            pt_raw = _boxcox_inv_arr(np.clip(f_out, lo_b, hi_b), lam)
         else:
             pt_raw = f_out.copy()
         if pos:
@@ -1670,13 +1711,15 @@ def _run_automfles_quantiles(
         cv_n = max(4, n_rec // 3)
         if n_rec - cv_n < 6:
             continue
-        q_tr_all = _col_quantiles_nb(z_mat, n_rec - cv_n, qs)
+        n_cv_tr = n_rec - cv_n
+        qs_cv = _adjust_qs_finite(qs, n_cv_tr)
+        q_tr_all = _col_quantiles_nb(z_clean, n_cv_tr, qs_cv)
         f_val = f_mat[n_rec - cv_n : n_rec]
         q_val = f_val[:, :, None] + sc_hist[n_rec - cv_n : n_rec, None, None] * q_tr_all[None, :, :]
         p_val = f_val
         if abs(lam - 1.0) > 1e-6:
-            q_val = _boxcox_inv_arr(q_val, lam)
-            p_val = _boxcox_inv_arr(p_val, lam)
+            q_val = _boxcox_inv_arr(np.clip(q_val, lo_b, hi_b), lam)
+            p_val = _boxcox_inv_arr(np.clip(p_val, lo_b, hi_b), lam)
         if pos:
             q_val = np.maximum(q_val, 0.0)
             p_val = np.maximum(p_val, 0.0)
@@ -1809,7 +1852,7 @@ def _tbats_ms_core_nb(y, periods, K_arr, alpha, beta, phi, gamma_s, ar_phi, hube
     for t in range(n):
         run_mad = (run_ad / t) if t > 0 else sc_e
         nz_mean = (nz_sum / nz_cnt) if nz_cnt > 0 else 1.0
-        sc_floor = max(0.35 * run_mad, 0.10 * nz_mean, 1e-3)
+        sc_floor = max(0.25 * run_mad, 1e-3 * nz_mean, 1e-4)
         sc_huber = sc_e if sc_e > sc_floor else sc_floor
         sc_cur = sc_huber if use_scale else 1.0
 
@@ -1867,7 +1910,7 @@ def _tbats_ms_core_nb(y, periods, K_arr, alpha, beta, phi, gamma_s, ar_phi, hube
 
     run_mad = (run_ad / n) if n > 0 else sc_e
     nz_mean = (nz_sum / nz_cnt) if nz_cnt > 0 else 1.0
-    sc_floor = max(0.35 * run_mad, 0.10 * nz_mean, 1e-3)
+    sc_floor = max(0.25 * run_mad, 1e-3 * nz_mean, 1e-4)
     sc_last = (sc_e if sc_e > sc_floor else sc_floor) if use_scale else 1.0
 
     ar_pow = ar_phi
@@ -1933,7 +1976,7 @@ def _run_autotbats_quantiles(
         return _damped_holt_short_conformal(y, H, qs, float(np.min(y)) >= 0.0)
 
     pos = float(np.min(y)) >= 0.0
-    strict_pos = float(np.min(y)) > 0.0
+    strict_pos = _allow_log_transform(y)
     use_scale = not _is_intermittent_series(y, thr=0.15)
 
     k_lo = np.array([min(3, int(p) // 2) if int(p) >= 2 else 0 for p in periods], dtype=np.int64)
@@ -1968,6 +2011,215 @@ def _run_autotbats_quantiles(
         pt = 0.5 * pt + 0.5 * p_h
         Q = np.sort(0.5 * Q + 0.5 * q_h, axis=1)
     return pt, Q
+
+
+# ----------------------------------------------------------- 5. Fast Analytical Multi-Step ETS kernel
+
+
+@_njit(cache=True, error_model="numpy")
+def _fast_ets_ms_core_nb(y, m, tr_mode, sea_mode, alpha, beta, phi, gamma, H, use_scale):
+    """Blazing-fast analytical multi-step ETS(A,N/Ad,N/A) state-space kernel."""
+    n = len(y)
+    f_out = np.empty(H, dtype=np.float64)
+    has_sea = (sea_mode > 0) and (m > 1) and (n >= 2 * m + 4)
+    has_tr = tr_mode > 0
+
+    if has_sea:
+        mu0 = 0.0
+        for i in range(2 * m):
+            mu0 += y[i]
+        mu0 /= 2.0 * m
+        l = mu0
+        s_buf = np.zeros(m, dtype=np.float64)
+        for j in range(m):
+            s_buf[j] = 0.5 * (y[j] + y[m + j]) - mu0
+        sm = 0.0
+        for j in range(m):
+            sm += s_buf[j]
+        sm /= m
+        for j in range(m):
+            s_buf[j] -= sm
+    else:
+        k0 = min(4, n)
+        l = 0.0
+        for i in range(k0):
+            l += y[i]
+        l /= max(k0, 1)
+        s_buf = np.zeros(1, dtype=np.float64)
+
+    b = 0.0
+    if has_tr and n >= 4:
+        k_tr = min(n, max(4, m if has_sea else 6))
+        b = (y[k_tr - 1] - y[0]) / max(float(k_tr - 1), 1.0)
+
+    t_warm = max(2 * m if has_sea else 8, 12)
+    n_rec_max = max(0, n - H - t_warm) if H > 0 else 0
+    z_mat = np.empty((max(n_rec_max, 1), max(H, 1)), dtype=np.float64)
+    f_mat = np.empty((max(n_rec_max, 1), max(H, 1)), dtype=np.float64)
+    sc_hist = np.empty(max(n_rec_max, 1), dtype=np.float64)
+
+    phi_sum = np.empty(max(H, 1), dtype=np.float64)
+    if H > 0:
+        ps = 0.0
+        pp = 1.0
+        for k in range(H):
+            pp *= phi
+            ps += pp
+            phi_sum[k] = ps
+
+    d0 = 0.0
+    c_d = min(n, 30)
+    for i in range(1, c_d):
+        d0 += abs(y[i] - y[i - 1])
+    sc_e = max(d0 / max(c_d - 1, 1), 1e-4)
+    run_ad = 0.0
+    nz_sum = 0.0
+    nz_cnt = 0
+    loss_1 = 0.0
+    rec_i = 0
+
+    for t in range(n):
+        run_mad = (run_ad / t) if t > 0 else sc_e
+        nz_mean = (nz_sum / nz_cnt) if nz_cnt > 0 else 1.0
+        sc_floor = max(0.25 * run_mad, 1e-3 * nz_mean, 1e-4)
+        sc_cur = (sc_e if sc_e > sc_floor else sc_floor) if use_scale else 1.0
+
+        if H > 0 and t >= t_warm and t < n - H and rec_i < n_rec_max:
+            sc_hist[rec_i] = sc_cur
+            for k in range(H):
+                sk = s_buf[(t + k) % m] if has_sea else 0.0
+                fk = l + (phi_sum[k] * b if has_tr else 0.0) + sk
+                f_mat[rec_i, k] = fk
+                z_mat[rec_i, k] = (y[t + k] - fk) / sc_cur
+            rec_i += 1
+
+        lt = l + (phi * b if has_tr else 0.0)
+        s_t = s_buf[t % m] if has_sea else 0.0
+        mu = lt + s_t
+        if not np.isfinite(mu) or abs(mu) > 1e14:
+            return f_out, z_mat, f_mat, sc_hist, 0, sc_cur, t_warm, 1e30, False
+
+        e = y[t] - mu
+        if t >= t_warm:
+            loss_1 += e * e
+
+        sc_h = sc_e if sc_e > sc_floor else sc_floor
+        cap = 5.0 * sc_h
+        e_st = cap if e > cap else (-cap if e < -cap else e)
+        sc_e = max(0.10 * min(abs(e), 4.0 * sc_h) + 0.90 * sc_e, sc_floor)
+        if t > 0:
+            run_ad += abs(y[t] - y[t - 1])
+        if abs(y[t]) > 0.0:
+            nz_sum += abs(y[t])
+            nz_cnt += 1
+
+        l = lt + alpha * e_st
+        if has_tr:
+            b = phi * b + beta * e_st
+        if has_sea:
+            s_buf[t % m] = s_t + gamma * e_st
+
+    run_mad = (run_ad / n) if n > 0 else sc_e
+    nz_mean = (nz_sum / nz_cnt) if nz_cnt > 0 else 1.0
+    sc_floor = max(0.25 * run_mad, 1e-3 * nz_mean, 1e-4)
+    sc_last = (sc_e if sc_e > sc_floor else sc_floor) if use_scale else 1.0
+
+    for k in range(H):
+        sk = s_buf[(n + k) % m] if has_sea else 0.0
+        f_out[k] = l + (phi_sum[k] * b if has_tr else 0.0) + sk
+    return f_out, z_mat, f_mat, sc_hist, rec_i, sc_last, t_warm, loss_1, True
+
+
+@_njit(cache=True, error_model="numpy")
+def _fit_fast_ets_ms_nb(y, m, tr_mode, sea_mode, H, use_scale):
+    a_grid = np.array([0.05, 0.15, 0.35, 0.65, 0.90])
+    b_grid = np.array([0.01, 0.06, 0.20]) if tr_mode > 0 else np.array([0.0])
+    p_grid = np.array([0.85, 0.94, 0.98]) if tr_mode > 0 else np.array([1.0])
+    g_grid = np.array([0.02, 0.10, 0.25]) if (sea_mode > 0 and m > 1) else np.array([0.0])
+
+    best_l = 1e30
+    ba, bb, bp, bg = 0.2, 0.0, 1.0, 0.0
+    found = False
+    for ia in range(len(a_grid)):
+        a = a_grid[ia]
+        for ib in range(len(b_grid)):
+            b = b_grid[ib]
+            if tr_mode > 0 and b > a:
+                continue
+            for ip in range(len(p_grid)):
+                p = p_grid[ip]
+                for ig in range(len(g_grid)):
+                    g = g_grid[ig]
+                    _, _, _, _, _, _, _, lv, ok = _fast_ets_ms_core_nb(y, m, tr_mode, sea_mode, a, b, p, g, 0, use_scale)
+                    if ok and lv < best_l:
+                        best_l = lv
+                        ba, bb, bp, bg = a, b, p, g
+                        found = True
+    if not found:
+        return np.zeros(H), np.zeros((1, H)), np.zeros((1, H)), np.ones(1), 0, 1.0, 0, False
+    f_out, z_mat, f_mat, sc_hist, rec_i, sc_last, t_warm, _, ok = _fast_ets_ms_core_nb(
+        y, m, tr_mode, sea_mode, ba, bb, bp, bg, H, use_scale
+    )
+    return f_out, z_mat, f_mat, sc_hist, rec_i, sc_last, t_warm, ok
+
+
+def _run_fast_ets_ms_quantiles(
+    y_raw: np.ndarray, H: int, m: int, qs: np.ndarray, max_len: int
+) -> tuple[np.ndarray, np.ndarray]:
+    y = y_raw[-max_len:] if len(y_raw) > max_len else y_raw
+    n = len(y)
+    if n < max(18, H + 10):
+        return _damped_holt_short_conformal(y, H, qs, float(np.min(y)) >= 0.0)
+    pos = float(np.min(y)) >= 0.0
+    strict_pos = _allow_log_transform(y)
+    use_scale = not _is_intermittent_series(y, thr=0.15)
+    has_sea = m > 1 and n >= 2 * m + H + 8
+    specs = [(0, 0, 1.0), (1, 0, 1.0)]
+    if has_sea:
+        specs.extend([(0, 1, 1.0), (1, 1, 1.0)])
+    if strict_pos:
+        specs.extend([(0, 0, 0.0), (1, 0, 0.0)])
+        if has_sea:
+            specs.append((1, 1, 0.0))
+    experts = []
+    for tr_m, sea_m, lam in specs:
+        yw = _boxcox_fwd_nb(y, lam)
+        f_out, z_mat, f_mat, sc_hist, n_rec, sc_last, t_st, ok = _fit_fast_ets_ms_nb(yw, m, tr_m, sea_m, H, use_scale)
+        if ok and n_rec >= 16:
+            experts.append((f_out, z_mat, f_mat, sc_hist, n_rec, sc_last, t_st, lam, False))
+    return _aggregate_conformal_experts(y, H, qs, experts, pos, use_scale, temp=4.5)
+
+
+def _is_flat_plateau(y: np.ndarray, m: int) -> bool:
+    """Detect dormant/constant trailing plateau (e.g., dead SKU or flatlined sensor)."""
+    if len(y) < 16:
+        return False
+    # Require a longer trailing run (24+) for zero-valued dead SKUs so intermittent series keep hurdle routing
+    is_zero_end = abs(float(y[-1])) <= 1e-12
+    k = 24 if is_zero_end else max(12, min(m, 24))
+    if len(y) < k + 4:
+        return False
+    tail = y[-k:]
+    span = float(np.ptp(tail))
+    full_span = max(float(np.ptp(y)), 1.0)
+    return span <= 1e-9 * full_span
+
+
+def _flat_plateau_conformal(y: np.ndarray, H: int, qs: np.ndarray, pos: bool) -> tuple[np.ndarray, np.ndarray]:
+    """Exact flat-plateau forecast with tight recency-weighted empirical residual bands."""
+    last_v = float(y[-1])
+    pt = np.full(H, max(last_v, 0.0) if pos else last_v, dtype=np.float64)
+    diffs = np.diff(y[-min(len(y), 90) :])
+    if len(diffs) >= 4:
+        w = 0.88 ** np.arange(len(diffs) - 1, -1, -1, dtype=np.float64)
+        q_d = _weighted_quantiles_nb(diffs, w, qs)
+    else:
+        q_d = np.zeros(len(qs), dtype=np.float64)
+    ks = np.sqrt(np.arange(1, H + 1, dtype=np.float64))
+    Q = pt[:, None] + ks[:, None] * q_d[None, :]
+    if pos:
+        Q = np.maximum(Q, 0.0)
+    return pt, np.sort(Q, axis=1)
 
 
 # ----------------------------------------------------------- Shared _ConformalAutoBase
@@ -2105,7 +2357,14 @@ class _ConformalAutoBase(_Univariate):
         order = np.argsort(qs)
         qs_sorted = qs[order]
         y_arr = np.asarray(self._history, dtype=np.float64)
-        pt, q_sorted = self._apply_exog_wrapper(y_arr, h_int, qs_sorted, X_future)
+        s_mag = float(np.max(np.abs(y_arr))) if y_arr.size else 1.0
+        rescale = s_mag > 1e5 or (0.0 < s_mag < 1e-2)
+        if rescale:
+            pt_s, q_s = self._apply_exog_wrapper(y_arr / s_mag, h_int, qs_sorted, X_future)
+            pt = pt_s * s_mag
+            q_sorted = q_s * s_mag
+        else:
+            pt, q_sorted = self._apply_exog_wrapper(y_arr, h_int, qs_sorted, X_future)
         if self.nonnegative:
             pt = np.maximum(pt, 0.0)
             q_sorted = np.maximum(q_sorted, 0.0)
@@ -2415,10 +2674,13 @@ class ConformalAutoForecast(_ConformalAutoBase):
         periods = _normalize_periods(m)
         m_main = int(periods[0]) if len(periods) > 0 else 1
         y_w = y[-self.max_history :] if len(y) > self.max_history else y
+        pos_w = float(np.min(y_w)) >= 0.0
+        if _is_flat_plateau(y_w, m_main):
+            return _flat_plateau_conformal(y_w, h, qs, pos_w)
         if _is_intermittent_series(y_w, thr=0.15):
             return _conformal_hurdle_ensemble(y_w, h, m_main, qs, self.max_history)
         if m_main == 1 and len(y_w) < 60:
-            return _damped_holt_short_conformal(y_w, h, qs, float(np.min(y_w)) >= 0.0)
+            return _damped_holt_short_conformal(y_w, h, qs, pos_w)
 
         p_tb, q_tb = _run_autotbats_quantiles(y_w, h, periods, qs, self.max_history)
         p_mf, q_mf = _run_automfles_quantiles(y_w, h, periods, qs, self.max_history)
@@ -2426,6 +2688,10 @@ class ConformalAutoForecast(_ConformalAutoBase):
             return 0.50 * p_tb + 0.50 * p_mf, np.sort(0.50 * q_tb + 0.50 * q_mf, axis=1)
         p_th, q_th = _run_autotheta_quantiles(y_w, h, m_main, qs, self.max_history)
         p_ar, q_ar = _run_autoarima_quantiles(y_w, h, m_main, qs, self.max_history)
-        pt = 0.28 * p_tb + 0.28 * p_mf + 0.24 * p_th + 0.20 * p_ar
-        Q = np.sort(0.28 * q_tb + 0.28 * q_mf + 0.24 * q_th + 0.20 * q_ar, axis=1)
-        return pt, Q
+        p_et, q_et = _run_fast_ets_ms_quantiles(y_w, h, m_main, qs, self.max_history)
+        p_stack = np.stack([p_tb, p_mf, p_th, p_ar, p_et], axis=0)
+        q_stack = np.stack([q_tb, q_mf, q_th, q_ar, q_et], axis=0)
+        w_fam = np.array([0.23, 0.17, 0.18, 0.21, 0.21], dtype=np.float64)
+        pt = 0.55 * np.tensordot(w_fam, p_stack, axes=(0, 0)) + 0.45 * np.median(p_stack, axis=0)
+        Q = 0.55 * np.tensordot(w_fam, q_stack, axes=(0, 0)) + 0.45 * np.median(q_stack, axis=0)
+        return pt, np.sort(Q, axis=1)
