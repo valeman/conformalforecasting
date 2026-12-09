@@ -139,7 +139,7 @@ def test_intermittent_family_nonneg_and_edge_cases(cls):
     assert np.all(fc.intervals[:, 0] <= fc.intervals[:, 1] + 1e-9)
 
 
-def test_wave3_edge_cases_short_leading_zero_and_obsolete():
+def test_edge_cases_short_leading_zero_and_obsolete():
     rng = np.random.default_rng(11)
     y_short = 50.0 + 3.0 * np.arange(16) + rng.normal(0, 1.5, 16)
     y_lead = np.concatenate([np.zeros(35), np.cumsum(rng.poisson(4, 55)).astype(float)])
@@ -222,7 +222,7 @@ def test_panel_api_dict_numpy_and_pandas():
     np.testing.assert_allclose(out_df["ConformalAutoForecast"].to_numpy(), out_df2["ConformalAutoForecast"].to_numpy())
 
 
-def test_wave4_scale_invariance_and_flat_plateau():
+def test_scale_invariance_and_flat_plateau():
     # Scale invariance across [1e-6, 1e20] and flat-plateau handling
     y_sc = _seasonal_series(72, m=12, seed=5)
     r1 = ConformalAutoForecast(season_length=12).fit(y_sc).forecast(6, level=90)

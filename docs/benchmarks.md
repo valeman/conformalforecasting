@@ -6,7 +6,7 @@ All benchmarks below were conducted under strict causal evaluation with **zero d
 
 ## 1. Sealed 29-Dataset Multi-Domain Held-Out Panel (312 Untouched Series)
 
-After locking all Wave 4 algorithms on a separate 261-series development panel, all 5 `ConformalAuto*` models and all 6 official `statsforecast 2.1.1` ancestors were evaluated once blind on **312 completely untouched held-out test series** drawn from **29 real-world public datasets** (Monash Forecasting Archive + ETT/LTSF spanning 9 domains and 7 frequencies from half-hourly to yearly; 15 s/series budget; **0.00% quantile crossings** across all models):
+After locking all model configurations on a separate 261-series development panel, all 5 `ConformalAuto*` models and all 6 official `statsforecast 2.1.1` ancestors were evaluated once blind on **312 completely untouched held-out test series** drawn from **29 real-world public datasets** (Monash Forecasting Archive + ETT/LTSF spanning 9 domains and 7 frequencies from half-hourly to yearly; 15 s/series budget; **0.00% quantile crossings** across all models):
 
 ![Sealed 29-Dataset Friedman-Nemenyi Podium and Coverage](img/sealed_29ds_podium.png)
 

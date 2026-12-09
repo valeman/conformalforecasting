@@ -1051,7 +1051,7 @@ def _run_autoarima_quantiles(y_raw: np.ndarray, H: int, m: int, qs: np.ndarray, 
     is_int = _is_intermittent_series(y, thr=0.15)
     use_scale = not is_int
 
-    # Wave 1A/3 Reflexio/GEPA win: on truly intermittent non-negative series (active window),
+    # On truly intermittent non-negative series (active window),
     # route to obsolescence-aware Conformal Hurdle (SBA + TSB + IMAPA).
     if is_int:
         return _conformal_hurdle_ensemble(y, H, m, qs, max_len)
