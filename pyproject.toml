@@ -1,0 +1,72 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "conformalforecasting"
+version = "0.1.0"
+description = "Blazing-fast, distribution-free probabilistic time-series forecasting — 22 conformal statistical models replacing AutoETS, AutoARIMA, AutoTheta, AutoMFLES, AutoTBATS, and intermittent demand suites with NumPy as the sole hard dependency."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Valery Manokhin", email = "val@valeriy.ai" },
+]
+keywords = [
+    "conformal prediction",
+    "time series",
+    "forecasting",
+    "probabilistic forecasting",
+    "prediction intervals",
+    "autoarima",
+    "autoets",
+    "autotheta",
+    "autotbats",
+    "mfles",
+    "intermittent demand",
+    "croston",
+    "statsforecast",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Scientific/Engineering :: Mathematics",
+]
+dependencies = [
+    "numpy>=1.22",
+]
+
+[project.optional-dependencies]
+fast = ["numba>=0.59"]
+pandas = ["pandas>=1.5"]
+all = ["numba>=0.59", "pandas>=1.5"]
+test = ["pytest>=7.0", "scikit-learn>=1.2", "pandas>=1.5"]
+
+[project.urls]
+Homepage = "https://github.com/valeman/conformalforecasting"
+Repository = "https://github.com/valeman/conformalforecasting"
+Issues = "https://github.com/valeman/conformalforecasting/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/conformalforecasting"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
+ignore = ["E501", "E741"]

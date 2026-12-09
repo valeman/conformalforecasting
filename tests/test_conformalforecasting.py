@@ -1,0 +1,227 @@
+"""Comprehensive test suite for conformalforecasting (all 22 models + panel API)."""
+
+from __future__ import annotations
+
+import copy
+import pickle
+
+import numpy as np
+import pytest
+from sklearn.base import clone
+
+import conformalforecasting as cf
+from conformalforecasting import (
+    ConformalADIDA,
+    ConformalAutoARIMA,
+    ConformalAutoETS,
+    ConformalAutoForecast,
+    ConformalAutoIntermittent,
+    ConformalAutoMFLES,
+    ConformalAutoTBATS,
+    ConformalAutoTheta,
+    ConformalCrostonClassic,
+    ConformalCrostonOptimized,
+    ConformalCrostonSBA,
+    ConformalDampedHolt,
+    ConformalForecast,
+    ConformalHolt,
+    ConformalHoltWinters,
+    ConformalIMAPA,
+    ConformalMSTL,
+    ConformalMultHoltWinters,
+    ConformalSES,
+    ConformalSTLF,
+    ConformalTBATS,
+    ConformalTheta,
+    ConformalTSB,
+)
+
+
+def _seasonal_series(n: int = 96, m: int = 12, seed: int = 0) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    t = np.arange(n, dtype=np.float64)
+    return 100.0 + 0.4 * t + 12.0 * np.sin(2.0 * np.pi * t / m) + rng.normal(0.0, 3.0, n)
+
+
+def _intermittent_series(n: int = 100, seed: int = 1) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    mask = rng.random(n) < 0.25
+    vals = rng.poisson(3.0, n).astype(np.float64) + 1.0
+    return np.where(mask, vals, 0.0)
+
+
+@pytest.mark.parametrize(
+    "cls",
+    [
+        ConformalAutoForecast,
+        ConformalAutoARIMA,
+        ConformalAutoTheta,
+        ConformalAutoMFLES,
+        ConformalAutoTBATS,
+    ],
+)
+def test_auto_models_multi_step_quantiles_and_exog(cls):
+    y = _seasonal_series(96, m=12, seed=42)
+    X_tr = np.column_stack([np.sin(np.arange(96) * 0.5), (np.arange(96) % 12 == 0).astype(float)])
+    X_fu = np.column_stack([np.sin(np.arange(96, 108) * 0.5), (np.arange(96, 108) % 12 == 0).astype(float)])
+
+    mod = cls(season_length=12).fit(y, X=X_tr)
+    fc = mod.forecast(12, level=[80, 90, 95], X_future=X_fu)
+    assert fc.predictions.shape == (12,)
+    assert fc.intervals.shape == (12, 2, 3)
+    assert np.all(np.isfinite(fc.predictions))
+    assert np.all(np.isfinite(fc.intervals))
+    # Zero quantile crossings across levels
+    assert np.all(fc.intervals[:, 0, 2] <= fc.intervals[:, 0, 1] + 1e-9)
+    assert np.all(fc.intervals[:, 0, 1] <= fc.intervals[:, 0, 0] + 1e-9)
+    assert np.all(fc.intervals[:, 0, 0] <= fc.intervals[:, 1, 0] + 1e-9)
+    assert np.all(fc.intervals[:, 1, 0] <= fc.intervals[:, 1, 1] + 1e-9)
+    assert np.all(fc.intervals[:, 1, 1] <= fc.intervals[:, 1, 2] + 1e-9)
+
+    qs = (0.05, 0.25, 0.5, 0.75, 0.95)
+    pt_q, qf = mod.forecast_quantiles(12, quantiles=qs, X_future=X_fu)
+    assert pt_q.shape == (12,)
+    assert qf.shape == (12, 5)
+    assert np.all(np.diff(qf, axis=1) >= -1e-9)
+
+
+@pytest.mark.parametrize(
+    "cls",
+    [
+        ConformalAutoETS,
+        ConformalSES,
+        ConformalHolt,
+        ConformalDampedHolt,
+        ConformalHoltWinters,
+        ConformalMultHoltWinters,
+        ConformalSTLF,
+        ConformalMSTL,
+        ConformalTheta,
+        ConformalTBATS,
+    ],
+)
+def test_ets_family_forecast_and_streaming(cls):
+    y = _seasonal_series(84, m=12, seed=7)
+    kwargs = {"seasonal_period": 12} if "seasonal_period" in cls().get_params() else {}
+    mod = cls(**kwargs).fit(y[:72])
+    fc = mod.forecast(6, level=[80, 90])
+    assert fc.predictions.shape == (6,)
+    assert fc.intervals.shape == (6, 2, 2)
+    assert np.all(np.isfinite(fc.predictions))
+    assert np.all(fc.intervals[:, 0, :] <= fc.intervals[:, 1, :] + 1e-9)
+
+    res = mod.run(y[72:78], alpha=0.1, batch_size=1)
+    assert res.predictions.shape == (6,)
+    assert 0.0 <= res.coverage <= 1.0
+
+
+@pytest.mark.parametrize(
+    "cls",
+    [
+        ConformalCrostonClassic,
+        ConformalCrostonOptimized,
+        ConformalCrostonSBA,
+        ConformalTSB,
+        ConformalADIDA,
+        ConformalIMAPA,
+        ConformalAutoIntermittent,
+    ],
+)
+def test_intermittent_family_nonneg_and_edge_cases(cls):
+    y = _intermittent_series(100, seed=3)
+    mod = cls().fit(y)
+    fc = mod.forecast(10, level=90)
+    assert fc.predictions.shape == (10,)
+    assert fc.intervals.shape == (10, 2)
+    assert np.all(np.isfinite(fc.predictions))
+    assert np.all(fc.predictions >= -1e-12)
+    assert np.all(fc.intervals[:, 0] >= -1e-12)
+    assert np.all(fc.intervals[:, 0] <= fc.intervals[:, 1] + 1e-9)
+
+
+def test_wave3_edge_cases_short_leading_zero_and_obsolete():
+    rng = np.random.default_rng(11)
+    y_short = 50.0 + 3.0 * np.arange(16) + rng.normal(0, 1.5, 16)
+    y_lead = np.concatenate([np.zeros(35), np.cumsum(rng.poisson(4, 55)).astype(float)])
+    y_obs = np.concatenate([rng.poisson(1.5, 70).astype(float), np.zeros(28)])
+    y_neg = -2000.0 + rng.normal(0, 80.0, 72)
+
+    for y, m in [(y_short, 1), (y_lead, 7), (y_obs, 7), (y_neg, 12)]:
+        fc = ConformalAutoForecast(season_length=m).fit(y).forecast(6, level=90)
+        assert np.all(np.isfinite(fc.predictions))
+        assert np.all(np.isfinite(fc.intervals))
+        assert np.all(fc.intervals[:, 0] <= fc.intervals[:, 1] + 1e-9)
+
+    # IMAPA negative large-scale guard
+    fc_imapa = ConformalIMAPA().fit(y_neg).forecast(6, level=90)
+    assert np.all(np.isfinite(fc_imapa.predictions))
+
+
+def test_sklearn_clone_pickle_deepcopy():
+    y = _seasonal_series(72, m=12, seed=9)
+    for cls in (ConformalAutoForecast, ConformalAutoARIMA, ConformalAutoETS, ConformalAutoIntermittent):
+        est = cls()
+        cloned = clone(est)
+        assert cloned.get_params() == est.get_params()
+        est.fit(y)
+        r0 = est.forecast(4, level=90)
+        r_pk = pickle.loads(pickle.dumps(est)).forecast(4, level=90)
+        r_dc = copy.deepcopy(est).forecast(4, level=90)
+        np.testing.assert_allclose(r0.predictions, r_pk.predictions)
+        np.testing.assert_allclose(r0.intervals, r_dc.intervals)
+
+
+def test_panel_api_dict_numpy_and_pandas():
+    pd = pytest.importorskip("pandas")
+    y1 = _seasonal_series(72, m=12, seed=1)
+    y2 = _seasonal_series(72, m=12, seed=2)
+
+    panel = ConformalForecast(
+        models=[ConformalAutoForecast(season_length=12), ConformalAutoTheta(season_length=12)],
+        freq="MS",
+        n_jobs=2,
+    )
+
+    # Dict input
+    out_dict = panel.forecast({"A": y1, "B": y2}, h=6, level=[80, 90])
+    assert set(out_dict.keys()) == {"A", "B"}
+    assert set(out_dict["A"].keys()) == {"ConformalAutoForecast", "ConformalAutoTheta"}
+    assert out_dict["A"]["ConformalAutoForecast"].predictions.shape == (6,)
+
+    # 2D NumPy input
+    out_np = panel.forecast(np.vstack([y1, y2]), h=6, level=90)
+    assert set(out_np.keys()) == {0, 1}
+
+    # pandas DataFrame input (drop-in StatsForecast format)
+    dates = pd.date_range("2020-01-01", periods=72, freq="MS")
+    df = pd.DataFrame(
+        {
+            "unique_id": ["A"] * 72 + ["B"] * 72,
+            "ds": np.concatenate([dates, dates]),
+            "y": np.concatenate([y1, y2]),
+        }
+    )
+    out_df = panel.forecast(df, h=6, level=[80, 90])
+    assert len(out_df) == 12
+    for col in [
+        "unique_id",
+        "ds",
+        "ConformalAutoForecast",
+        "ConformalAutoForecast-lo-80",
+        "ConformalAutoForecast-hi-80",
+        "ConformalAutoForecast-lo-90",
+        "ConformalAutoForecast-hi-90",
+        "ConformalAutoTheta",
+    ]:
+        assert col in out_df.columns
+    assert np.all(out_df["ConformalAutoForecast-lo-90"] <= out_df["ConformalAutoForecast-hi-90"] + 1e-9)
+
+    # fit() + predict() two-step workflow
+    panel.fit(df)
+    out_df2 = panel.predict(h=6, level=[80, 90])
+    np.testing.assert_allclose(out_df["ConformalAutoForecast"].to_numpy(), out_df2["ConformalAutoForecast"].to_numpy())
+
+
+def test_public_exports_version():
+    assert cf.__version__ == "0.1.0"
+    assert len(cf.__all__) == 26

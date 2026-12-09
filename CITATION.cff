@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+title: "ConformalForecasting: Blazing-Fast Distribution-Free Probabilistic Time-Series Forecasting"
+message: "If you use conformalforecasting in your research or production systems, please cite it as below."
+type: software
+authors:
+  - family-names: Manokhin
+    given-names: Valery
+    email: val@valeriy.ai
+repository-code: "https://github.com/valeman/conformalforecasting"
+url: "https://github.com/valeman/conformalforecasting"
+license: MIT
+version: "0.1.0"
+date-released: "2026-12-09"
+keywords:
+  - conformal prediction
+  - probabilistic forecasting
+  - time series
+  - autoarima
+  - autoets
+  - intermittent demand
