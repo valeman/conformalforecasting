@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "conformalforecasting"
-version = "0.3.0"
+version = "0.3.1"
 description = "Blazing-fast, distribution-free probabilistic time-series forecasting — 22 conformal statistical models replacing AutoETS, AutoARIMA, AutoTheta, AutoMFLES, AutoTBATS, and intermittent demand suites with NumPy as the sole hard dependency."
 readme = "README.md"
 license = { text = "MIT" }
