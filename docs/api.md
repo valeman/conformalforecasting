@@ -1,8 +1,8 @@
 # API Reference
 
-Auto-generated from NumPy-style docstrings across all 26 public exports of `conformalforecasting`.
+Auto-generated from NumPy-style docstrings across all 36 public exports of `conformalforecasting`.
 
-## Panel Runner & Result Containers
+## Panel Runner, Evaluation & Result Containers
 
 ::: conformalforecasting
     options:
@@ -15,6 +15,16 @@ Auto-generated from NumPy-style docstrings across all 26 public exports of `conf
         - ConformalForecast
         - ForecastResult
         - UnivariateResult
+        - evaluate
+        - mae
+        - rmse
+        - smape
+        - mase
+        - coverage
+        - interval_score
+        - pinball_loss
+        - wis
+        - crps
 
 ## Unified & Auto Statistical Forecasters
 

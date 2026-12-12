@@ -35,7 +35,7 @@ Classical statistical forecasting libraries (`statsforecast`, Hyndman's `forecas
 - **22 production conformal models in one unified package:** Flagship `ConformalAutoForecast`, `ConformalAutoARIMA`, `ConformalAutoTheta`, `ConformalAutoMFLES`, `ConformalAutoTBATS`, all 11 Hyndman ETS & decomposition replacers (`ConformalAutoETS`, `ConformalSES`, `ConformalHolt`, `ConformalDampedHolt`, `ConformalHoltWinters`, `ConformalMultHoltWinters`, `ConformalSTLF`, `ConformalMSTL`, `ConformalTheta`, `ConformalTBATS`, `ConformalTSB`), and all 6 intermittent demand models (`ConformalCrostonClassic`, `ConformalCrostonOptimized`, `ConformalCrostonSBA`, `ConformalADIDA`, `ConformalIMAPA`, `ConformalAutoIntermittent`).
 - **Recency-Center + GEB-Stabilized Conformal Tails:** Combines exponentially recency-weighted nonconformity scores at center quantiles (minimizing total-variation drift under non-stationarity via Barber et al., 2023) with full-history empirical stabilization at extreme tails (95%–99.5%) and isotonic rearrangement (**0.00% quantile crossings guaranteed**).
 - **Conformal Hurdle Intermittent Demand Routing:** Automatically detects active-window intermittency and SKU obsolescence without hurting trending, leading-zero, or dense seasonal series.
-- **Zero-bloat architecture:** Pure `numpy>=1.22` is the sole hard dependency; optional `numba>=0.59` (`[fast]`) unlocks compiled kernels, and optional `pandas` (`[pandas]`) enables drop-in long-format `(unique_id, ds, y)` panel forecasting.
+- **Zero-bloat architecture:** Pure `numpy>=1.22` is the sole hard dependency; optional `numba>=0.59` (`[fast]`) unlocks compiled kernels, and optional `pandas` (`[pandas]`) or `polars` (`[polars]`) enables drop-in long-format `(unique_id, ds, y)` panel forecasting, rolling-origin `cross_validation()`, and `evaluate()`.
 
 ---
 
@@ -48,7 +48,7 @@ pip install conformalforecasting
 # Recommended: with Numba JIT acceleration (100x-1,720x speedups)
 pip install "conformalforecasting[fast]"
 
-# With optional pandas DataFrame panel support
+# With optional pandas + Polars DataFrame panel support
 pip install "conformalforecasting[all]"
 ```
 
@@ -74,9 +74,9 @@ print("90% lower:", fc.intervals[:, 0, 1].round(2))
 print("90% upper:", fc.intervals[:, 1, 1].round(2))
 ```
 
-### 2. Multi-Series Panel Forecasting (Drop-In `StatsForecast` Workflow)
+### 2. Multi-Series Panel Forecasting, Cross-Validation & Evaluation (pandas / Polars / Dict)
 
-`ConformalForecast` works natively with plain Python dicts, 2D NumPy arrays, **or** tidy `pandas.DataFrame` panels in standard `(unique_id, ds, y)` format:
+`ConformalForecast` works natively with plain Python dicts, 2D NumPy arrays, **`pandas.DataFrame`**, or **`polars.DataFrame`** panels in standard `(unique_id, ds, y)` format:
 
 ```python
 from conformalforecasting import (
@@ -85,6 +85,7 @@ from conformalforecasting import (
     ConformalAutoARIMA,
     ConformalAutoETS,
     ConformalAutoTBATS,
+    evaluate,
 )
 
 cf = ConformalForecast(
@@ -98,8 +99,12 @@ cf = ConformalForecast(
     n_jobs=4,
 )
 
-# Works with pandas DataFrame (unique_id, ds, y) OR dict {uid: array}
+# Works with pandas DataFrame, Polars DataFrame, OR dict {uid: array}
 forecasts = cf.forecast(df, h=12, level=[80, 90, 95])
+
+# Strictly causal rolling-origin cross-validation + probabilistic evaluation
+cv = cf.cross_validation(df, h=12, step_size=6, n_windows=3, level=[80, 90, 95])
+scores = evaluate(cv, train_df=df, season_length=12)  # MAE, RMSE, sMAPE, MASE, WIS, CRPS, cov_80/90/95
 ```
 
 ### 3. Exogenous Calendar / Promo Covariates & Full Quantile Fans

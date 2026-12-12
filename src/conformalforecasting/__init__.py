@@ -59,16 +59,38 @@ from conformalforecasting.intermittent import (
     ConformalCrostonSBA,
     ConformalIMAPA,
 )
+from conformalforecasting.metrics import (
+    coverage,
+    crps,
+    evaluate,
+    interval_score,
+    mae,
+    mase,
+    pinball_loss,
+    rmse,
+    smape,
+    wis,
+)
 from conformalforecasting.panel import ConformalForecast
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "__version__",
-    # Panel runner & result types
+    # Panel runner, evaluation & result types
     "ConformalForecast",
     "ForecastResult",
     "UnivariateResult",
+    "evaluate",
+    "mae",
+    "rmse",
+    "smape",
+    "mase",
+    "coverage",
+    "interval_score",
+    "pinball_loss",
+    "wis",
+    "crps",
     # Flagship unified & Auto* family (5 models)
     "ConformalAutoForecast",
     "ConformalAutoARIMA",
