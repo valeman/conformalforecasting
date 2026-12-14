@@ -236,5 +236,32 @@ def test_scale_invariance_and_flat_plateau():
 
 
 def test_public_exports_version():
-    assert cf.__version__ == "0.3.1"
+    assert cf.__version__ == "0.3.2"
     assert len(cf.__all__) == 36
+
+
+def test_autoarima_regime_adapt_causality_and_non_crossing():
+    y = _seasonal_series(320, m=12, seed=7)
+    y[270:] += 1.8 * np.arange(1, len(y) - 270 + 1)
+    y_fit, y_te = y[:250], y[250:]
+    for adapt in (False, True):
+        y_pert = y_te.copy()
+        y_pert[23:] += 5e3
+        r1 = cf.ConformalAutoARIMA(season_length=12, regime_adapt=adapt).fit(y_fit).run(
+            y_te, alpha=(0.50, 0.05, 0.10), batch_size=10
+        )
+        r2 = cf.ConformalAutoARIMA(season_length=12, regime_adapt=adapt).fit(y_fit).run(
+            y_pert, alpha=(0.50, 0.05, 0.10), batch_size=10
+        )
+        np.testing.assert_array_equal(r1.predictions[:23], r2.predictions[:23])
+        np.testing.assert_array_equal(r1.intervals[:23], r2.intervals[:23])
+        iv = r1.intervals
+        assert np.all(np.isfinite(iv)) and np.all(np.isfinite(r1.predictions))
+        assert np.all(iv[:, 0, 1] <= iv[:, 0, 2] + 1e-9)
+        assert np.all(iv[:, 0, 2] <= iv[:, 0, 0] + 1e-9)
+        assert np.all(iv[:, 0, 0] <= r1.predictions + 1e-9)
+        assert np.all(r1.predictions <= iv[:, 1, 0] + 1e-9)
+        assert np.all(iv[:, 1, 0] <= iv[:, 1, 2] + 1e-9)
+        assert np.all(iv[:, 1, 2] <= iv[:, 1, 1] + 1e-9)
+    m = cf.ConformalAutoARIMA(season_length=12, regime_adapt=True, nonnegative=True).fit(y_fit)
+    np.testing.assert_array_equal(m.predict_interval(alpha=(0.05, 0.10)), m.predict_interval(alpha=(0.05, 0.10)))

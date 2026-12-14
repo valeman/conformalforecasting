@@ -2487,6 +2487,14 @@ class ConformalAutoARIMA(_ConformalAutoBase):
         Maximum trailing observations used for fitting and conformal calibration.
     nonnegative : bool, default False
         If True, clip forecasts and intervals at zero.
+    conformal_rule : str, default "split_exact_capped"
+        Streaming conformal quantile rule (``"split_exact_capped"``,
+        ``"recency_geb"``, ``"split_sym"``, or ``"interp"``).
+    regime_adapt : bool, default False
+        If True, enables opt-in fast-forgetting drift/RLS experts and a
+        strictly causal zero-drift split-tail Conformal-PID calibration layer
+        for streams with frequent abrupt slope, volatility, or tail breaks
+        (stronger post-break recovery at a ~1.4% stationary WIS trade-off).
     """
 
     def __init__(
@@ -2497,11 +2505,13 @@ class ConformalAutoARIMA(_ConformalAutoBase):
         nonnegative: bool = False,
         seasonal_period: int | None = None,
         conformal_rule: str = "split_exact_capped",
+        regime_adapt: bool = False,
     ):
         super().__init__(alpha=alpha, max_history=max_history, nonnegative=nonnegative)
         self.season_length = season_length
         self.seasonal_period = seasonal_period
         self.conformal_rule = str(conformal_rule)
+        self.regime_adapt = bool(regime_adapt)
         self._stream: Any = None
 
     def _effective_m(self) -> int:
@@ -2516,6 +2526,7 @@ class ConformalAutoARIMA(_ConformalAutoBase):
                 np.asarray(self._history, dtype=np.float64),
                 self._effective_m(),
                 q_rule=self.conformal_rule,
+                regime_adapt=self.regime_adapt,
             )
         return self._stream
 

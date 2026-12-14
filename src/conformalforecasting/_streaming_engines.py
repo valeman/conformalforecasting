@@ -58,6 +58,13 @@ def _phase_vol_loop_nb(eraw, m, flr, ph_sc_in):
 
 @_njit(cache=True, error_model="numpy")
 def _vol_standardize(e_arr, lam, winsor_k, z_clip, floor):
+    """Strictly causal dual-timescale EWMA volatility standardization.
+
+    Tracks a winsorized slow EWMA alongside a consecutive-shock gated fast EWMA:
+    isolated 1-step spikes remain winsorized (zero stationary bloat), while
+    persistent volatility or drift breaks (2+ consecutive shocks > 1.85*s_slow)
+    engage the fast scale immediately and calm drops pull scale back smoothly.
+    """
     n = len(e_arr)
     z = np.empty(n, dtype=np.float64)
     s_arr = np.empty(n + 1, dtype=np.float64)
@@ -65,17 +72,51 @@ def _vol_standardize(e_arr, lam, winsor_k, z_clip, floor):
     s0 = 0.0
     for i in range(k0):
         s0 += abs(e_arr[i])
-    s = max(s0 / max(k0, 1), floor)
-    s_arr[0] = s
+    s_slow = max(s0 / max(k0, 1), floor)
+    s_fast = s_slow
+    s_eff = s_slow
+    s_arr[0] = s_eff
+    hi_streak = 0
+    lo_streak = 0
+    lam_fast = 0.38
+
     for i in range(n):
-        sc = s if s > floor else floor
-        v = min(z_clip, max(-z_clip, e_arr[i] / sc))
+        sc = s_eff if s_eff > floor else floor
+        v = e_arr[i] / sc
+        if v > z_clip:
+            v = z_clip
+        elif v < -z_clip:
+            v = -z_clip
         z[i] = v
-        ar = abs(e_arr[i])
-        if winsor_k > 0.0 and ar > winsor_k * sc:
-            ar = winsor_k * sc
-        s = max(lam * ar + (1.0 - lam) * s, floor)
-        s_arr[i + 1] = s
+
+        ae_raw = abs(e_arr[i])
+        if ae_raw > 1.85 * s_slow:
+            hi_streak += 1
+        elif hi_streak > 0:
+            hi_streak -= 1
+
+        if ae_raw < 0.55 * s_slow:
+            lo_streak += 1
+        else:
+            lo_streak = 0
+
+        ar_s = ae_raw
+        if winsor_k > 0.0 and ar_s > winsor_k * s_slow:
+            ar_s = winsor_k * s_slow
+        s_slow = max(lam * ar_s + (1.0 - lam) * s_slow, floor)
+
+        ref_f = s_fast if s_fast > s_slow else s_slow
+        cap_f = (7.0 if hi_streak >= 2 else 2.8) * ref_f
+        ar_f = ae_raw if ae_raw < cap_f else cap_f
+        s_fast = max(lam_fast * ar_f + (1.0 - lam_fast) * s_fast, floor)
+
+        if hi_streak >= 2 and s_fast > s_slow:
+            s_eff = s_fast
+        elif lo_streak >= 6 and s_fast < 0.72 * s_slow:
+            s_eff = 0.45 * s_slow + 0.55 * s_fast
+        else:
+            s_eff = s_slow
+        s_arr[i + 1] = s_eff
     return z, s_arr
 
 
@@ -1120,10 +1161,11 @@ def _fit_theta_1step_nb(y, m, sea_mode, dynamic, phi, huber_k, use_ar):
 class _StreamExpert:
     """One strictly causal 1-step streaming expert (ARIMA or MFLES family)."""
 
-    def __init__(self, kind: str, q_rule: str = "split_exact_capped", max_hist: int = 650, **cfg: Any) -> None:
+    def __init__(self, kind: str, q_rule: str = "split_exact_capped", max_hist: int = 650, z_win: int = 400, **cfg: Any) -> None:
         self.kind = kind
         self.q_rule = q_rule
         self.max_hist = int(max_hist)
+        self.z_win = int(z_win)
         self.cfg = cfg
         self.cv_wis: float = np.nan
         self._hist: list[float] = []
@@ -1346,7 +1388,7 @@ class _StreamExpert:
             flr = max(1e-12, 1e-10 * float(np.mean(np.abs(full[:n_p]))))
             z_all, s_all = _vol_standardize(eraw, lam_v, 4.0, 20.0, flr)
             st_i = min(n_p - 4, max(d + (2 * m if D > 0 and m > 1 else 0) + 2, 4)) if n_p > 8 else 0
-            qv = _conformal_quantiles(z_all[st_i:n_p][-400:], q_lv, self.q_rule)
+            qv = _conformal_quantiles(z_all[st_i:n_p][-self.z_win:], q_lv, self.q_rule)
             mu_b = yhat[n_p : n_p + B]
             sc_b = s_all[n_p : n_p + B]
             pt = mu_b + sc_b * float(qv[2 * A])
@@ -1383,7 +1425,7 @@ class _StreamExpert:
             z_all, s_all = _vol_standardize(eraw, lam_v, 4.0, 20.0, flr)
             max_l = int(np.max(lags)) + diff_d + 4
             st_i = min(n_p - 4, max_l) if n_p > 8 else 0
-            qv = _conformal_quantiles(z_all[st_i:n_p][-400:], q_lv, self.q_rule)
+            qv = _conformal_quantiles(z_all[st_i:n_p][-self.z_win:], q_lv, self.q_rule)
             mu_b = yhat[n_p : n_p + B]
             sc_b = s_all[n_p : n_p + B]
             pt = mu_b + sc_b * float(qv[2 * A])
@@ -1598,6 +1640,10 @@ class _OnlineConformalHedge:
         prior_n: float = 8.0,
         hist_cv_eta: float = 2.5,
         q_rule: str = "recency_geb",
+        regime_adapt: bool = False,
+        pid_kp: float = 0.14,
+        pid_ki: float = 0.05,
+        pid_revert: float = 0.95,
     ) -> None:
         self.discount = float(discount)
         self.discount_slow = float(discount_slow)
@@ -1608,6 +1654,10 @@ class _OnlineConformalHedge:
         self.prior_n = float(prior_n)
         self.hist_cv_eta = float(hist_cv_eta)
         self.q_rule = str(q_rule)
+        self.regime_adapt = bool(regime_adapt)
+        self.pid_kp = float(pid_kp)
+        self.pid_ki = float(pid_ki)
+        self.pid_revert = float(pid_revert)
         self._experts: list[_StreamExpert] = []
         self._S: np.ndarray | None = None
         self._cnt: np.ndarray | None = None
@@ -1621,6 +1671,8 @@ class _OnlineConformalHedge:
         self._hist_tail: float = 0.0
         self._const_val: float | None = None
         self._last_cache: tuple[Any, np.ndarray, np.ndarray] | None = None
+        self._pid_state: dict[float, tuple[float, float, float, float]] = {}
+        self._last_pid_raw: tuple[Any, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool] | None = None
 
     def fit_experts(self, y_raw: np.ndarray, experts: list[_StreamExpert]) -> "_OnlineConformalHedge":
         y = np.asarray(y_raw, dtype=np.float64).ravel()
@@ -1676,7 +1728,76 @@ class _OnlineConformalHedge:
                     prior[ki] = 0.25
         self._prior = prior
         self._last_cache = None
+        self._pid_state = {}
+        self._last_pid_raw = None
         return self
+
+    def _apply_split_pid_batch(
+        self,
+        lo_raw: np.ndarray,
+        hi_raw: np.ndarray,
+        pt: np.ndarray,
+        al_arr: np.ndarray,
+        y_obs: np.ndarray | None,
+        nonneg: bool,
+        commit: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Strictly causal zero-drift split-tail Conformal-PID scaling per alpha."""
+        B, A = lo_raw.shape
+        keys = [round(float(a), 6) for a in al_arr]
+        log_lo = np.empty(A, dtype=np.float64)
+        log_hi = np.empty(A, dtype=np.float64)
+        int_lo = np.empty(A, dtype=np.float64)
+        int_hi = np.empty(A, dtype=np.float64)
+        for j, k in enumerate(keys):
+            ll, lh, il, ih = self._pid_state.get(k, (0.0, 0.0, 0.0, 0.0))
+            log_lo[j], log_hi[j], int_lo[j], int_hi[j] = ll, lh, il, ih
+
+        half_a = 0.5 * al_arr
+        order_a = np.argsort(al_arr)
+        inv_order = np.empty_like(order_a)
+        inv_order[order_a] = np.arange(A)
+
+        out_lo = np.empty((B, A), dtype=np.float64)
+        out_hi = np.empty((B, A), dtype=np.float64)
+        n_obs = 0 if y_obs is None else len(y_obs)
+
+        for t in range(B):
+            pt_t = float(pt[t])
+            w_lo = np.maximum(pt_t - lo_raw[t], 0.0)
+            w_hi = np.maximum(hi_raw[t] - pt_t, 0.0)
+            m_lo = np.exp(np.clip(log_lo, -0.45, 0.95))
+            m_hi = np.exp(np.clip(log_hi, -0.45, 0.95))
+
+            lo_t = pt_t - m_lo * w_lo
+            hi_t = pt_t + m_hi * w_hi
+            if nonneg:
+                lo_t = np.maximum(lo_t, 0.0)
+                hi_t = np.maximum(hi_t, 0.0)
+
+            lo_s = np.maximum.accumulate(np.minimum(lo_t[order_a], pt_t))
+            hi_s = np.minimum.accumulate(np.maximum(hi_t[order_a], pt_t))
+            lo_t = lo_s[inv_order]
+            hi_t = hi_s[inv_order]
+            out_lo[t] = lo_t
+            out_hi[t] = hi_t
+
+            if t < n_obs:
+                yt = float(y_obs[t])
+                if np.isfinite(yt):
+                    miss_lo = (yt < lo_t).astype(np.float64)
+                    miss_hi = (yt > hi_t).astype(np.float64)
+                    e_lo = miss_lo - half_a
+                    e_hi = miss_hi - half_a
+                    int_lo = 0.85 * int_lo + 0.15 * e_lo
+                    int_hi = 0.85 * int_hi + 0.15 * e_hi
+                    log_lo = np.clip(self.pid_revert * log_lo + self.pid_kp * e_lo + self.pid_ki * int_lo, -0.45, 0.95)
+                    log_hi = np.clip(self.pid_revert * log_hi + self.pid_kp * e_hi + self.pid_ki * int_hi, -0.45, 0.95)
+
+        if commit:
+            for j, k in enumerate(keys):
+                self._pid_state[k] = (float(log_lo[j]), float(log_hi[j]), float(int_lo[j]), float(int_hi[j]))
+        return out_lo, out_hi
 
     def _weights(self) -> np.ndarray:
         nq, K = self._S.shape
@@ -1832,6 +1953,13 @@ class _OnlineConformalHedge:
             hi = np.minimum.accumulate(hi, axis=1)
             lo = np.minimum(lo, pt[:, None])
             hi = np.maximum(hi, pt[:, None])
+        if self.regime_adapt:
+            nonneg_flag = bool(nonnegative or self._nonneg_hist)
+            self._last_pid_raw = ((B, tuple(rev)), al_arr.copy(), lo.copy(), hi.copy(), pt.copy(), nonneg_flag)
+            y_rev_orig = np.asarray(prefix[:-1], dtype=np.float64) if B > 1 else None
+            lo, hi = self._apply_split_pid_batch(lo, hi, pt, al_arr, y_rev_orig, nonneg_flag, commit=False)
+        else:
+            self._last_pid_raw = None
         return lo, hi, pt
 
     def learn_batch(self, y_new: np.ndarray) -> None:
@@ -1849,11 +1977,50 @@ class _OnlineConformalHedge:
                     ex.update_batch(yw)
                 self._hist_tail = float(yw[-1])
                 self._last_cache = None
+                self._last_pid_raw = None
                 return
 
         B = len(yw)
         rev = [float(v) for v in yw[:-1]] if B > 1 else []
         key = (B, tuple(rev))
+
+        # Commit strictly causal split-tail PID state using exact raw Hedge outputs from this batch
+        if self.regime_adapt:
+            if self._last_pid_raw is not None and self._last_pid_raw[0] == key:
+                _, al_p, lo_p, hi_p, pt_p, nn_p = self._last_pid_raw
+                self._apply_split_pid_batch(lo_p, hi_p, pt_p, al_p, yv, nn_p, commit=True)
+            else:
+                # Fallback when update() is called directly without preceding forecast_batch()
+                al_track = sorted(set(self._HEDGE_ALPHAS.tolist()) | set(self._pid_state.keys()))
+                al_arr = np.asarray(al_track, dtype=np.float64)
+                qs_p, Q_p, pairs_p, med_p = self._collect_Q(rev, B, al_arr)
+                if self.winsor_k > 0.0 and len(self._experts) >= 3:
+                    Q_p = _winsorize_2d_nb(Q_p, self.winsor_k)
+                W_full = self._weights()
+                q_idx = np.array([int(np.argmin(np.abs(self._q_grid - q))) for q in qs_p], dtype=np.int64)
+                W_use = W_full[q_idx]
+                Q_mean = np.einsum("qk,qkb->qb", W_use, Q_p)
+                if self.wmed_blend > 0.0 and len(self._experts) >= 3:
+                    Q_med = np.empty_like(Q_mean)
+                    for b in range(B):
+                        Q_med[:, b] = _wmedian_rows_nb(Q_p[:, :, b], W_use)
+                    Q_comb = (1.0 - self.wmed_blend) * Q_mean + self.wmed_blend * Q_med
+                else:
+                    Q_comb = Q_mean
+                Q_comb = np.sort(Q_comb, axis=0)
+                if self._is_rescaled:
+                    Q_comb = Q_comb * self._scale_mag
+                if self._nonneg_hist:
+                    Q_comb = np.maximum(Q_comb, 0.0)
+                pt_p = Q_comb[med_p].copy()
+                lo_p = np.empty((B, len(al_arr)), dtype=np.float64)
+                hi_p = np.empty((B, len(al_arr)), dtype=np.float64)
+                for j, (li, ui) in enumerate(pairs_p):
+                    lo_p[:, j] = np.minimum(Q_comb[li], pt_p)
+                    hi_p[:, j] = np.maximum(Q_comb[ui], pt_p)
+                self._apply_split_pid_batch(lo_p, hi_p, pt_p, al_arr, yv, self._nonneg_hist, commit=True)
+        self._last_pid_raw = None
+
         if self._last_cache is not None and self._last_cache[0] == key:
             _, qs, Q_all = self._last_cache
         else:
@@ -1891,6 +2058,7 @@ def build_arima_streaming_engine(
     q_rule: str = "split_exact_capped",
     discount: float = 0.85,
     eta: float = 1.5,
+    regime_adapt: bool = False,
 ) -> _OnlineConformalHedge:
     """Build pure-ARIMA/SARIMA + Online RLS-AR/SAR streaming conformal engine."""
     arr = np.asarray(y, dtype=np.float64).ravel()
@@ -1949,7 +2117,29 @@ def build_arima_streaming_engine(
     if float(np.min(arr)) >= 0.0 and float(np.mean(arr <= 1e-12)) >= 0.08:
         experts.append(_StreamExpert("tsb", q_rule=q_rule, max_hist=mh))
 
-    eng = _OnlineConformalHedge(discount=discount, eta=eta, q_rule=q_rule)
+    # 5. Short-window (z_win=45) conformal calibration twins (fast local regime/tail tracking, zero clean WIS cost)
+    experts.extend([
+        _StreamExpert("sarima", q_rule=q_rule, max_hist=mh, z_win=45, m=1, d=1, D=0, allow_ar=True, drift_alpha=0.12, huber_k=5.0),
+        _StreamExpert("rls_sar", q_rule=q_rule, max_hist=mh, z_win=45, lags=[1, 2, 3], diff_d=1, lam_rls=0.96, ridge0=0.5),
+    ])
+    if m_use > 1 and n >= 2 * m_use + 4:
+        experts.extend([
+            _StreamExpert("sarima", q_rule=q_rule, max_hist=mh, z_win=45, m=m_use, d=1, D=1, allow_ar=True, drift_alpha=0.0, huber_k=5.0),
+            _StreamExpert("rls_sar", q_rule=q_rule, max_hist=mh, z_win=45, lags=[1, 2, m_use], diff_d=1, lam_rls=0.96, ridge0=1.0),
+        ])
+
+    # 6. Opt-in fast-forgetting drift/RLS experts paired with zero-drift split-tail Conformal-PID
+    if regime_adapt:
+        experts.extend([
+            _StreamExpert("sarima", q_rule=q_rule, max_hist=mh, m=1, d=1, D=0, allow_ar=False, drift_alpha=0.28, huber_k=5.0),
+            _StreamExpert("rls_sar", q_rule=q_rule, max_hist=mh, lags=[1, 2, 3], diff_d=1, lam_rls=0.93, ridge0=0.5),
+        ])
+        if m_use > 1 and n >= 2 * m_use + 4:
+            experts.append(
+                _StreamExpert("sarima", q_rule=q_rule, max_hist=mh, m=m_use, d=1, D=1, allow_ar=True, drift_alpha=0.22, huber_k=5.0)
+            )
+
+    eng = _OnlineConformalHedge(discount=discount, eta=eta, q_rule=q_rule, regime_adapt=regime_adapt)
     return eng.fit_experts(arr, experts)
 
 
