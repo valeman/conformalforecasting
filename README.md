@@ -124,7 +124,26 @@ point, q_grid = model.forecast_quantiles(
 
 ## Verified Benchmarks
 
-### 1. Sealed 29-Dataset Multi-Domain Held-Out Benchmark (312 Untouched Series)
+### 1. Full-Corpus 2,782-Dataset Online Streaming Benchmark (11 Quantile Levels, 0 Failures)
+
+Evaluated strictly causally across **2,782 common real-world datasets** spanning **4 collections weighted equally at 25% each** (2,652 BOOM telemetry datasets, 56 LOTSA/classic datasets, 46 TIME datasets, and 28 fev/GiftEval/Chronos datasets) — sweeping **#1 through #6 out of 84 forecasting and conformal methods** with **0 failed, 0 NaN, 0 refused, and 0 infinite series** across all six models (clipped [0.01, 100] geometric-mean WIS, 2,000-draw paired bootstrap 95% CIs):
+
+| Rank | Model | Rel. WIS vs Split (95% CI) | Rel. WIS vs Laplace (95% CI) | Win % vs Laplace | MAE / Laplace | W90 / Laplace | Cov95 / Cov90 | Zero-BOOM Core (130 ds) vs Laplace | Faults / NaN |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **1** | **ConformalAutoETS** | **0.576** [0.524, 0.624] | **0.626** [0.575, 0.676] | **90.1%** | **0.557×** | **0.349×** | 93.2% / 89.8% | **0.645** (99.2% wins) | **0 / 0** |
+| **2** | **ConformalAutoForecast** | **0.601** [0.549, 0.650] | **0.650** [0.596, 0.699] | **90.7%** | **0.653×** | **0.509×** | **95.2% / 91.1%** | **0.645** (96.9% wins) | **0 / 0** |
+| **3** | **ConformalAutoARIMA** | **0.610** [0.558, 0.658] | **0.660** [0.607, 0.714] | **90.6%** | **0.655×** | **0.518×** | **95.1% / 91.0%** | **0.658** (96.2% wins) | **0 / 0** |
+| **4** | **ConformalAutoTheta** | **0.624** [0.572, 0.674] | **0.676** [0.618, 0.728] | **85.0%** | **0.673×** | **0.574×** | **95.1% / 90.9%** | **0.672** (96.2% wins) | **0 / 0** |
+| **5** | **ConformalAutoMFLES** | **0.634** [0.579, 0.685] | **0.688** [0.637, 0.739] | **89.3%** | **0.704×** | **0.532×** | **95.0% / 90.9%** | **0.678** (96.2% wins) | **0 / 0** |
+| **6** | **ConformalAutoTBATS** | **0.654** [0.596, 0.709] | **0.708** [0.649, 0.760] | **84.0%** | **0.692×** | **0.574×** | **95.2% / 91.0%** | **0.710** (93.1% wins) | **0 / 0** |
+| — | Laplace (skaters) | 0.912 [0.821, 1.004] | 1.000 [1.000, 1.000] | — | 1.000× | 1.000× | 94.8% / 91.3% | 1.000 | 0 / 0 |
+| — | SplitConformal | 1.000 [1.000, 1.000] | 1.097 [0.993, 1.210] | 35.4% | 1.332× | 0.997× | 92.5% / 87.5% | 1.018 | 0 / 0 |
+
+*Live dual-horizon leaderboard (Track A 336 units across 7 equal-weight pillars & Track B 242 multi-step views / 2,534 windows, where `ConformalAutoForecast`, `ConformalAutoARIMA`, and `ConformalAutoETS` rank #1–#3 on Track A and #1–#4 open-source on Track B): [conformalbenchmark.org](https://conformalbenchmark.org).*
+
+---
+
+### 2. Multi-Domain Held-Out Multi-Step Benchmark (29 Datasets, 312 Untouched Series)
 
 Evaluated blind across **312 completely untouched held-out test series** spanning **29 real-world public datasets** (Monash Forecasting Archive + ETT/LTSF across 9 domains and 7 frequencies from half-hourly to yearly; 15 s/series budget vs. `statsforecast 2.1.1`):
 
@@ -146,7 +165,7 @@ Evaluated blind across **312 completely untouched held-out test series** spannin
 
 ---
 
-### 2. Complete Official M5 Competition (All 42,840 Series, L1–L12, H = 28, 9 Quantiles)
+### 3. Complete Official M5 Competition (All 42,840 Series, L1–L12, H = 28, 9 Quantiles)
 
 Evaluated across **all 42,840 official Walmart M5 series** (1.20 million test forecasts, zero NaNs, 0.00% quantile crossings) against all 24 official M5 organizers' baselines and the Kaggle Top-50 ML winners:
 
@@ -165,7 +184,7 @@ Evaluated across **all 42,840 official Walmart M5 series** (1.20 million test fo
 
 ---
 
-### 3. Complete Intermittent Demand Suite: 6-for-6 Sweep Over `statsforecast`
+### 4. Complete Intermittent Demand Suite: 6-for-6 Sweep Over `statsforecast`
 
 On 1,000 stratified official M5 Level-12 intermittent Walmart SKUs (H = 28, 9 quantiles) vs. `statsforecast 2.1.1` + `ConformalIntervals`:
 
@@ -209,7 +228,7 @@ On 1,000 stratified official M5 Level-12 intermittent Walmart SKUs (H = 28, 9 qu
   title   = {ConformalForecasting: Blazing-Fast Distribution-Free Probabilistic Time-Series Forecasting},
   year    = {2026},
   url     = {https://github.com/valeman/conformalforecasting},
-  version = {0.2.0}
+  version = {0.3.1}
 }
 ```
 
