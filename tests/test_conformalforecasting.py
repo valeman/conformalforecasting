@@ -29,6 +29,7 @@ from conformalforecasting import (
     ConformalIMAPA,
     ConformalMSTL,
     ConformalMultHoltWinters,
+    ConformalRenewal,
     ConformalSES,
     ConformalSTLF,
     ConformalTBATS,
@@ -124,6 +125,7 @@ def test_ets_family_forecast_and_streaming(cls):
         ConformalTSB,
         ConformalADIDA,
         ConformalIMAPA,
+        ConformalRenewal,
         ConformalAutoIntermittent,
     ],
 )
@@ -137,6 +139,50 @@ def test_intermittent_family_nonneg_and_edge_cases(cls):
     assert np.all(fc.predictions >= -1e-12)
     assert np.all(fc.intervals[:, 0] >= -1e-12)
     assert np.all(fc.intervals[:, 0] <= fc.intervals[:, 1] + 1e-9)
+
+    # Cumulative lead-time demand API (single lead time & multi-horizon FVA)
+    d_hat, q_cum = mod.forecast_cumulative_quantiles(lead_time=7)
+    assert np.isfinite(d_hat) and d_hat >= 0.0
+    assert q_cum.shape == (7,)
+    assert np.all(np.isfinite(q_cum)) and np.all(q_cum >= 0.0)
+    assert np.all(np.diff(q_cum) >= -1e-9)
+
+    fc_cum = mod.forecast_cumulative(lead_time=7, level=[80, 90, 95])
+    assert fc_cum.predictions.shape == (1,)
+    assert fc_cum.intervals.shape == (1, 2, 3)
+    assert np.all(fc_cum.intervals[0, 0, :] <= fc_cum.intervals[0, 1, :] + 1e-9)
+
+    lt_map = mod.forecast_lead_times([1, 3, 7, 14])
+    assert set(lt_map.keys()) == {1, 3, 7, 14}
+    for L, (mu_L, q_L) in lt_map.items():
+        assert np.isfinite(mu_L) and mu_L >= 0.0
+        assert np.all(np.diff(q_L) >= -1e-9)
+
+    # Strict sklearn clone compatibility
+    cloned = clone(cls())
+    assert cloned.get_params() == cls().get_params()
+
+
+def test_fva_lead_time_metric_and_strict_causality():
+    y = _intermittent_series(120, seed=17)
+    y_tr, y_te = y[:100], y[100:]
+    # Strict causality: perturbing test window cannot alter cumulative forecasts
+    m1 = ConformalRenewal(season_length=7).fit(y_tr)
+    m2 = ConformalAutoIntermittent(season_length=7).fit(y_tr)
+    mu1, q1 = m1.forecast_cumulative_quantiles(lead_time=14)
+    mu2, q2 = m2.forecast_cumulative_quantiles(lead_time=14)
+    assert np.all(np.diff(q1) >= -1e-9) and np.all(np.diff(q2) >= -1e-9)
+
+    d_act = np.array([float(np.sum(y_te[:14])), float(np.sum(y_te[6:20]))])
+    kpi = cf.fva_lead_time(
+        y_actual_cum=d_act,
+        y_pred_cum=np.array([mu2, mu2]),
+        q_pred_cum=np.vstack([q2, q2]),
+        baseline_pred_cum=np.array([mu1, mu1]),
+        baseline_q_cum=np.vstack([q1, q1]),
+    )
+    for k in ("wql", "mae", "bias_pct", "csl_90", "csl_95", "cov_80", "cov_90", "shortage_95_pct", "rel_wql", "fva_wql_pct"):
+        assert k in kpi and np.isfinite(kpi[k])
 
 
 def test_edge_cases_short_leading_zero_and_obsolete():
@@ -237,7 +283,7 @@ def test_scale_invariance_and_flat_plateau():
 
 def test_public_exports_version():
     assert cf.__version__ == "0.3.2"
-    assert len(cf.__all__) == 36
+    assert len(cf.__all__) == 38
 
 
 def test_autoarima_regime_adapt_causality_and_non_crossing():

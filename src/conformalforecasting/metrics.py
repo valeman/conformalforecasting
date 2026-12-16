@@ -22,6 +22,7 @@ __all__ = [
     "pinball_loss",
     "wis",
     "crps",
+    "fva_lead_time",
     "evaluate",
 ]
 
@@ -437,4 +438,83 @@ def _evaluate_dict(
                     lbl = str(int(lv)) if float(lv).is_integer() else f"{lv:g}"
                     rec[f"cov_{lbl}"] = coverage(y_all, lo, hi)
         out[m] = rec
+    return out
+
+
+def fva_lead_time(
+    y_actual_cum: Any,
+    y_pred_cum: Any,
+    q_pred_cum: Any,
+    quantile_levels: Sequence[float] = (0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95),
+    baseline_pred_cum: Any | None = None,
+    baseline_q_cum: Any | None = None,
+) -> dict[str, float]:
+    """Forecast Value Added (FVA) & inventory KPIs for cumulative lead-time demand.
+
+    Evaluates cumulative demand over lead time :math:`D_L = \\sum_{k=1}^L y_{n+k}`
+    across a panel of SKUs/origins and optionally normalizes error metrics to a
+    reference baseline (e.g., Classical Croston = ``1.000``, where positive
+    ``fva_*_pct`` indicates percentage improvement over the baseline).
+
+    Returns a dictionary containing:
+    ``wql``, ``mae``, ``bias_pct``, ``csl_90``, ``csl_95``, ``cov_80``, ``cov_90``,
+    ``shortage_95_pct`` (plus ``rel_wql``, ``fva_wql_pct``, ``rel_mae``,
+    ``fva_mae_pct`` when baseline predictions are supplied).
+    """
+    d_act = np.asarray(y_actual_cum, dtype=np.float64).ravel()
+    d_hat = np.asarray(y_pred_cum, dtype=np.float64).ravel()
+    Q = np.asarray(q_pred_cum, dtype=np.float64)
+    taus = np.asarray(quantile_levels, dtype=np.float64).ravel()
+    if Q.ndim == 1:
+        Q = Q[None, :]
+    if Q.shape[0] != d_act.size or Q.shape[1] != taus.size:
+        raise ValueError(
+            f"q_pred_cum shape {Q.shape} incompatible with y_actual_cum ({d_act.size},) and quantile_levels ({taus.size},)."
+        )
+
+    den = max(float(np.sum(np.abs(d_act))), 1e-12)
+    diff = d_act[:, None] - Q
+    pb = np.maximum(taus[None, :] * diff, (taus[None, :] - 1.0) * diff)
+    wql_vec = 2.0 * np.sum(pb, axis=0) / den
+    wql_val = float(np.mean(wql_vec))
+    mae_val = float(np.sum(np.abs(d_act - d_hat)) / den)
+    bias_pct = float(np.sum(d_hat - d_act) / den * 100.0)
+
+    out: dict[str, float] = {
+        "wql": wql_val,
+        "mae": mae_val,
+        "bias_pct": bias_pct,
+    }
+
+    def _find_q(target: float) -> int | None:
+        idx = int(np.argmin(np.abs(taus - target)))
+        return idx if abs(float(taus[idx]) - target) < 1e-6 else None
+
+    i05, i10, i90, i95 = _find_q(0.05), _find_q(0.10), _find_q(0.90), _find_q(0.95)
+    if i90 is not None:
+        out["csl_90"] = float(np.mean(d_act <= Q[:, i90] + 1e-9))
+    if i95 is not None:
+        out["csl_95"] = float(np.mean(d_act <= Q[:, i95] + 1e-9))
+        out["shortage_95_pct"] = float(np.sum(np.maximum(0.0, d_act - Q[:, i95])) / den * 100.0)
+    if i10 is not None and i90 is not None:
+        out["cov_80"] = float(np.mean((d_act >= Q[:, i10] - 1e-9) & (d_act <= Q[:, i90] + 1e-9)))
+    if i05 is not None and i95 is not None:
+        out["cov_90"] = float(np.mean((d_act >= Q[:, i05] - 1e-9) & (d_act <= Q[:, i95] + 1e-9)))
+
+    if baseline_pred_cum is not None:
+        b_hat = np.asarray(baseline_pred_cum, dtype=np.float64).ravel()
+        b_mae = max(float(np.sum(np.abs(d_act - b_hat)) / den), 1e-12)
+        out["rel_mae"] = mae_val / b_mae
+        out["fva_mae_pct"] = (1.0 - out["rel_mae"]) * 100.0
+
+    if baseline_q_cum is not None:
+        Qb = np.asarray(baseline_q_cum, dtype=np.float64)
+        if Qb.ndim == 1:
+            Qb = Qb[None, :]
+        db = d_act[:, None] - Qb
+        pbb = np.maximum(taus[None, :] * db, (taus[None, :] - 1.0) * db)
+        b_wql = max(float(np.mean(2.0 * np.sum(pbb, axis=0) / den)), 1e-12)
+        out["rel_wql"] = wql_val / b_wql
+        out["fva_wql_pct"] = (1.0 - out["rel_wql"]) * 100.0
+
     return out

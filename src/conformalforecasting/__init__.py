@@ -48,7 +48,6 @@ from conformalforecasting.ets import (
     ConformalSTLF,
     ConformalTBATS,
     ConformalTheta,
-    ConformalTSB,
     ForecastResult,
 )
 from conformalforecasting.intermittent import (
@@ -58,11 +57,14 @@ from conformalforecasting.intermittent import (
     ConformalCrostonOptimized,
     ConformalCrostonSBA,
     ConformalIMAPA,
+    ConformalRenewal,
+    ConformalTSB,
 )
 from conformalforecasting.metrics import (
     coverage,
     crps,
     evaluate,
+    fva_lead_time,
     interval_score,
     mae,
     mase,
@@ -91,13 +93,14 @@ __all__ = [
     "pinball_loss",
     "wis",
     "crps",
+    "fva_lead_time",
     # Flagship unified & Auto* family (5 models)
     "ConformalAutoForecast",
     "ConformalAutoARIMA",
     "ConformalAutoTheta",
     "ConformalAutoMFLES",
     "ConformalAutoTBATS",
-    # Complete Hyndman ETS & Decomposition family (11 models)
+    # Complete Hyndman ETS & Decomposition family (10 models)
     "ConformalAutoETS",
     "ConformalSES",
     "ConformalHolt",
@@ -108,12 +111,13 @@ __all__ = [
     "ConformalMSTL",
     "ConformalTheta",
     "ConformalTBATS",
-    "ConformalTSB",
-    # Complete Intermittent Demand family (6 models)
+    # Complete Intermittent & Renewal Demand family (8 models)
     "ConformalCrostonClassic",
     "ConformalCrostonOptimized",
     "ConformalCrostonSBA",
+    "ConformalTSB",
     "ConformalADIDA",
     "ConformalIMAPA",
+    "ConformalRenewal",
     "ConformalAutoIntermittent",
 ]
