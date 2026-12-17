@@ -10,7 +10,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-009E73.svg)](LICENSE)
 [![CI](https://github.com/valeman/conformalforecasting/actions/workflows/tests.yml/badge.svg)](https://github.com/valeman/conformalforecasting/actions/workflows/tests.yml)
 
-**22 distribution-free conformal statistical forecasters — replacing AutoETS, AutoARIMA, AutoTheta, AutoMFLES, AutoTBATS, MSTL, and intermittent demand suites with pure NumPy as the sole hard dependency.**
+**23 distribution-free conformal statistical forecasters — replacing AutoETS, AutoARIMA, AutoTheta, AutoMFLES, AutoTBATS, MSTL, and intermittent/renewal demand suites with pure NumPy as the sole hard dependency.**
 
 *100×–1,720× faster · 0.0% failures across 30 public datasets · 0.00% quantile crossings · Exact empirical coverage · [Read the Docs →](https://valeman.github.io/conformalforecasting/)*
 
@@ -32,7 +32,7 @@ Classical statistical forecasting libraries (`statsforecast`, Hyndman's `forecas
 
 **ConformalForecasting** solves all three from first principles:
 
-- **22 production conformal models in one unified package:** Flagship `ConformalAutoForecast`, `ConformalAutoARIMA`, `ConformalAutoTheta`, `ConformalAutoMFLES`, `ConformalAutoTBATS`, all 11 Hyndman ETS & decomposition replacers (`ConformalAutoETS`, `ConformalSES`, `ConformalHolt`, `ConformalDampedHolt`, `ConformalHoltWinters`, `ConformalMultHoltWinters`, `ConformalSTLF`, `ConformalMSTL`, `ConformalTheta`, `ConformalTBATS`, `ConformalTSB`), and all 6 intermittent demand models (`ConformalCrostonClassic`, `ConformalCrostonOptimized`, `ConformalCrostonSBA`, `ConformalADIDA`, `ConformalIMAPA`, `ConformalAutoIntermittent`).
+- **23 production conformal models in one unified package:** Flagship `ConformalAutoForecast`, `ConformalAutoARIMA`, `ConformalAutoTheta`, `ConformalAutoMFLES`, `ConformalAutoTBATS`, all 10 Hyndman ETS & decomposition replacers (`ConformalAutoETS`, `ConformalSES`, `ConformalHolt`, `ConformalDampedHolt`, `ConformalHoltWinters`, `ConformalMultHoltWinters`, `ConformalSTLF`, `ConformalMSTL`, `ConformalTheta`, `ConformalTBATS`), and the complete 8-model intermittent & renewal demand suite (`ConformalCrostonClassic`, `ConformalCrostonOptimized`, `ConformalCrostonSBA`, `ConformalTSB`, `ConformalADIDA`, `ConformalIMAPA`, `ConformalRenewal`, `ConformalAutoIntermittent`) with cumulative lead-time forecasting (`forecast_cumulative()`, `forecast_lead_times()`, `fva_lead_time()`).
 - **Recency-Center + GEB-Stabilized Conformal Tails:** Combines exponentially recency-weighted nonconformity scores at center quantiles (minimizing total-variation drift under non-stationarity via Barber et al., 2023) with full-history empirical stabilization at extreme tails (95%–99.5%) and isotonic rearrangement (**0.00% quantile crossings guaranteed**).
 - **Conformal Hurdle Intermittent Demand Routing:** Automatically detects active-window intermittency and SKU obsolescence without hurting trending, leading-zero, or dense seasonal series.
 - **Zero-bloat architecture:** Pure `numpy>=1.22` is the sole hard dependency; optional `numba>=0.59` (`[fast]`) unlocks compiled kernels, and optional `pandas` (`[pandas]`) or `polars` (`[polars]`) enables drop-in long-format `(unique_id, ds, y)` panel forecasting, rolling-origin `cross_validation()`, and `evaluate()`.
@@ -184,30 +184,37 @@ Evaluated across **all 42,840 official Walmart M5 series** (1.20 million test fo
 
 ---
 
-### 4. Complete Intermittent Demand Suite: 6-for-6 Sweep Over `statsforecast`
+### 4. Large-Scale 23-Dataset Intermittent & Multi-Lead-Time Benchmark (7,273 Series, 29,092 Forecasts/Model)
 
-On 1,000 stratified official M5 Level-12 intermittent Walmart SKUs (H = 28, 9 quantiles) vs. `statsforecast 2.1.1` + `ConformalIntervals`:
+Evaluated across **23 real-world intermittent/sparse/lumpy datasets** spanning 11 domains (industrial spare parts, M5 Walmart, UCI Online Retail I & II, VN1 supply chain, FreshRetailNet-50K, B2B-Parts-Rec, Australian PBS, Monash/LOTSA) and 4 frequency-multiple cumulative lead times, normalized to 1972 `Classical_Croston = 1.000` (positive FVA% = improvement over Croston):
 
-| Intermittent Model | Runtime / series | WRMSSE (Ours / SF) | WSPL (Ours / SF) | WSPL Gain | Cov95 (Ours / SF) |
-|---|---:|---:|---:|---:|---:|
-| `ConformalCrostonClassic` | 0.59 ms | **0.9841** / 0.9976 | **0.3014** / 0.3846 | **-21.6%** | **95.4%** / 69.9% |
-| `ConformalCrostonOptimized` | 0.65 ms | **0.9860** / 1.0029 | **0.3117** / 0.3833 | **-18.7%** | **94.7%** / 70.8% |
-| `ConformalCrostonSBA` | 0.59 ms | **0.9760** / 0.9896 | **0.3024** / 0.3780 | **-20.0%** | **94.9%** / 70.1% |
-| `ConformalTSB` | 0.64 ms | **0.9865** / 0.9943 | **0.3039** / 0.3897 | **-22.0%** | **95.0%** / 70.5% |
-| `ConformalADIDA` | 0.61 ms | **0.9865** / 0.9965 | **0.3017** / 0.3891 | **-22.5%** | **95.0%** / 69.9% |
-| `ConformalIMAPA` | 0.63 ms | **0.9822** / 0.9975 | **0.3004** / 0.3879 | **-22.6%** | **95.1%** / 70.0% |
-| **`ConformalAutoIntermittent`** | 10.39 ms | **0.9779** | **0.3023** | — | **94.1%** |
+| Rank | Model | Track 2 Rel. wQL (↓) | FVA% (↑) | Track 1 CumRMSSE (↓) | Rel. SPEC (↓) | CSL95 / Cov90 | Short95 | Faults | Med ms |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **1** | **`ConformalAutoIntermittent`** | **`0.714`** | **`+28.6%`** | `0.843` (`+15.8%`) | `0.697` | `90.0% / 82.8%` | `6.59%` | **`0`** | `48.3` |
+| **2** | **`ConformalCrostonOptimized`** | **`0.744`** | **`+25.6%`** | **`0.834`** (**`+16.6%`**) | **`0.660`** | `88.9% / 83.0%` | `6.72%` | **`0`** | **`2.8`** |
+| **3** | **`ConformalRenewal`** | **`0.749`** | **`+25.1%`** | `0.889` (`+11.1%`) | `0.740` | `88.9% / 81.8%` | `8.25%` | **`0`** | `6.8` |
+| **4** | **`ConformalTSB`** | **`0.756`** | **`+24.4%`** | `0.850` (`+15.0%`) | `0.767` | `89.5% / 82.9%` | `7.41%` | **`0`** | **`2.1`** |
+| **5** | **`ConformalIMAPA`** | **`0.759`** | **`+24.1%`** | `0.844` (`+15.6%`) | `0.772` | `89.2% / 82.7%` | `7.47%` | **`0`** | `2.2` |
+| **6** | **`ConformalCrostonClassic`** | **`0.769`** | **`+23.1%`** | `0.881` (`+11.9%`) | `0.773` | **`90.5% / 83.8%`** | **`6.32%`** | **`0`** | **`2.0`** |
+| **7** | **`ConformalADIDA`** | **`0.782`** | **`+21.8%`** | `0.886` (`+11.4%`) | `0.778` | `88.5% / 82.1%` | `8.02%` | **`0`** | **`2.0`** |
+| **8** | **`ConformalCrostonSBA`** | **`0.784`** | **`+21.6%`** | `0.913` (`+8.7%`) | `0.743` | `88.7% / 82.5%` | `6.72%` | **`0`** | `2.3` |
+| 9 | Amazon `DeepRenewal_Exact` | `0.825` | `+17.5%` | `1.011` (`-1.1%`) | `0.891` | `90.4% / 84.4%` | `7.77%` | `0` | `37.4` |
+| 10–12 | `statsforecast` `IMAPA / TSB / ADIDA` | `0.858–0.877` | `+12.3–14.2%` | `0.896–0.910` | `0.814–0.850` | `82.7–84.2% / 68.5–69.8%` | `11.59–13.14%` | `0` | `0.4` |
+| 13–14 | Amazon `DeepRenewal_Hybrid / Flat` | `0.934–0.946` | `+5.4–6.6%` | `1.020–1.027` (`-1.9 to -2.7%`) | `0.968–0.980` | `87.8% / 74.9–75.4%` | `10.34%` | `0` | `37.4` |
+| 16 | `Classical_Croston` (1972 anchor) | `1.000` | `+0.0%` | `1.000` (`+0.0%`) | `1.000` | `89.3% / 78.5%` | `17.05%` | `0` | `0.4` |
+
+*All 8 `conformalforecasting` intermittent models sweep #1–#8 on Track 2 (and #1–#8 on the 50% held-out lockbox) with `0` faults, while all 3 Amazon `DeepRenewal` neural variants post negative FVA (`-1.1%` to `-2.7%`; `-3.4%` to `-7.1%` on lockbox) against 1972 Croston on cumulative lead-time RMSSE.*
 
 ---
 
-## Complete Model Catalog (22 Forecasters)
+## Complete Model Catalog (23 Forecasters)
 
 | Family | Models Included | Replaces |
 |---|---|---|
 | **Unified Auto** | `ConformalAutoForecast` | Automatic model selection + exogenous covariates |
 | **Auto Statistical** | `ConformalAutoARIMA`, `ConformalAutoTheta`, `ConformalAutoMFLES`, `ConformalAutoTBATS` | `statsforecast` / `forecast` AutoARIMA, AutoTheta, AutoMFLES, AutoTBATS |
 | **ETS & Decomposition** | `ConformalAutoETS`, `ConformalSES`, `ConformalHolt`, `ConformalDampedHolt`, `ConformalHoltWinters`, `ConformalMultHoltWinters`, `ConformalSTLF`, `ConformalMSTL`, `ConformalTheta`, `ConformalTBATS` | Hyndman `ets`, `ses`, `holt`, `hw`, `stlf`, `mstl`, `thetaf`, `tbats` |
-| **Intermittent Demand** | `ConformalCrostonClassic`, `ConformalCrostonOptimized`, `ConformalCrostonSBA`, `ConformalTSB`, `ConformalADIDA`, `ConformalIMAPA`, `ConformalAutoIntermittent` | `statsforecast` Croston, SBA, TSB, ADIDA, IMAPA |
+| **Intermittent & Renewal** | `ConformalCrostonClassic`, `ConformalCrostonOptimized`, `ConformalCrostonSBA`, `ConformalTSB`, `ConformalADIDA`, `ConformalIMAPA`, `ConformalRenewal`, `ConformalAutoIntermittent` | `statsforecast` Croston/SBA/TSB/ADIDA/IMAPA & GluonTS DeepRenewal |
 | **Panel Runner** | `ConformalForecast` | `StatsForecast` multi-series panel interface |
 
 ---
@@ -228,7 +235,7 @@ On 1,000 stratified official M5 Level-12 intermittent Walmart SKUs (H = 28, 9 qu
   title   = {ConformalForecasting: Blazing-Fast Distribution-Free Probabilistic Time-Series Forecasting},
   year    = {2026},
   url     = {https://github.com/valeman/conformalforecasting},
-  version = {0.3.1}
+  version = {0.4.0}
 }
 ```
 
