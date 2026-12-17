@@ -204,6 +204,113 @@ def _croston_core_nb(y, alpha_z, alpha_p, sba_factor):
 
 
 @_njit(cache=True, error_model="numpy")
+def _optimize_croston_block_l1_nb(y):
+    """Causal multi-step cumulative-block L1 tuning of (alpha_z, alpha_p, sba_factor)."""
+    n = len(y)
+    nz_cnt = 0
+    for i in range(n):
+        if y[i] > 0.0:
+            nz_cnt += 1
+    if nz_cnt == 0:
+        return 0.1, 0.1, 0.95
+    adi = int(round(float(n) / float(nz_cnt)))
+    if adi < 1:
+        adi = 1
+    k_ev = adi * 2
+    if k_ev < 4:
+        k_ev = 4
+    if k_ev > 12:
+        k_ev = 12
+    max_k = n // 4
+    if max_k < 1:
+        max_k = 1
+    if k_ev > max_k:
+        k_ev = max_k
+
+    t_warm = n // 4
+    if t_warm < 14:
+        t_warm = 14
+    if n - t_warm < k_ev + 4:
+        return 0.1, 0.1, 0.95
+
+    cs = np.empty(n + 1, dtype=np.float64)
+    cs[0] = 0.0
+    for i in range(n):
+        cs[i + 1] = cs[i] + y[i]
+
+    az_grid = np.array([0.05, 0.12, 0.25, 0.45], dtype=np.float64)
+    ap_grid = np.array([0.03, 0.08, 0.16, 0.30], dtype=np.float64)
+    best_loss = 1e300
+    best_az = 0.1
+    best_ap = 0.1
+    best_sf = 0.95
+
+    for ai in range(4):
+        az = az_grid[ai]
+        for pi in range(4):
+            ap = ap_grid[pi]
+            sf = 1.0 - 0.5 * ap
+            yhat, _, _, _, _, _ = _croston_core_nb(y, az, ap, sf)
+            loss = 0.0
+            cnt = 0
+            el = 0
+            decay_base = 1.0 - 0.5 * ap
+            for t in range(n - k_ev + 1):
+                if y[t] > 0.0:
+                    el = 0
+                else:
+                    el += 1
+                if t >= t_warm:
+                    f_t = yhat[t]
+                    if el > 0:
+                        f_t = f_t * (decay_base ** float(el))
+                    y_blk = cs[t + k_ev] - cs[t]
+                    d = y_blk - f_t * float(k_ev)
+                    loss += d if d >= 0.0 else -d
+                    cnt += 1
+            if cnt > 0:
+                avg = loss / float(cnt)
+                if avg < best_loss:
+                    best_loss = avg
+                    best_az = az
+                    best_ap = ap
+                    best_sf = sf
+    return best_az, best_ap, best_sf
+
+
+def _croston_right_censored(
+    y: np.ndarray,
+    alpha_z: float,
+    alpha_p: float,
+    sba_factor: float,
+    obs_prior: float = 0.02,
+    obs_rate: float = 0.04,
+) -> tuple[np.ndarray, float, float, float]:
+    """Right-censored Bayesian-survival Croston / SBA rate & arrival probability."""
+    n = len(y)
+    nz = np.flatnonzero(y > 0.0)
+    if len(nz) == 0:
+        return np.ones(n, dtype=np.float64), 0.0, 0.001, 1.0
+    _, z_arr, _, f_raw, p_raw, _ = _croston_core_nb(y, alpha_z, alpha_p, sba_factor)
+    p_int = max(1.0 / max(p_raw, 1e-4), 1.0)
+    z_cur = f_raw / max(sba_factor * p_raw, 1e-6)
+    elapsed = int(n - 1 - int(nz[-1]))
+    if elapsed <= 0:
+        return z_arr, max(0.0, f_raw), min(1.0, max(0.001, p_raw)), max(z_cur, 1e-6)
+
+    p_occ = min(0.995, max(0.002, 1.0 / p_int))
+    log_surv_act = float(elapsed) * math.log(max(1.0 - p_occ, 1e-9))
+    eff_e = max(0.0, float(elapsed) - 0.5 * p_int)
+    p_dead_prior = min(0.5, obs_prior + (1.0 - math.exp(-obs_rate * eff_e / p_int)) * 0.45)
+    surv_act = math.exp(max(-40.0, log_surv_act * 0.65))
+    w_active = ((1.0 - p_dead_prior) * surv_act) / max((1.0 - p_dead_prior) * surv_act + p_dead_prior, 1e-12)
+    p_eff = max(p_int, (1.0 - alpha_p) * p_int + alpha_p * (float(elapsed) + 1.0))
+    f_cens = sba_factor * (z_cur / p_eff) * w_active
+    p_out = min(1.0, max(0.001, (1.0 / p_eff) * w_active))
+    return z_arr, max(0.0, f_cens), p_out, max(z_cur, 1e-6)
+
+
+@_njit(cache=True, error_model="numpy")
 def _tsb_core_nb(y, alpha_d, alpha_p):
     n = len(y)
     yhat = np.empty(n, dtype=np.float64)
@@ -1117,46 +1224,39 @@ def _fit_intermittent_family(
     if len(y) > max_history:
         y = y[-max_history:]
     n = len(y)
+    if not np.any(y > 0.0):
+        return np.zeros(H, dtype=np.float64), np.zeros((H, len(qs)), dtype=np.float64)
     if n < 10:
         mu = float(np.mean(y))
         q = _vec_quantiles_nb(y, qs)
         return np.full(H, mu, dtype=np.float64), np.tile(q, (H, 1))
 
+    is_croston_family = method in ("croston_classic", "croston_sba", "croston_optimized")
     if method == "croston_classic":
-        _, z_arr, _, f_base, p_cur, _ = _croston_core_nb(y, 0.1, 0.1, 1.0)
-        z_cur = f_base / max(p_cur, 1e-4)
+        z_arr, f_base, p_cur, z_cur = _croston_right_censored(y, 0.1, 0.1, 1.0)
     elif method == "croston_sba":
-        _, z_arr, _, f_base, p_cur, _ = _croston_core_nb(y, 0.1, 0.1, 0.95)
-        z_cur = f_base / max(p_cur, 1e-4)
+        z_arr, f_base, p_cur, z_cur = _croston_right_censored(y, 0.1, 0.1, 0.95)
     elif method == "croston_optimized":
-        best_sse = 1e30
-        best = None
-        for az in (0.05, 0.12, 0.25, 0.45):
-            for ap in (0.05, 0.12, 0.25):
-                res = _croston_core_nb(y, az, ap, 1.0 - ap / 2.0)
-                if res[5] < best_sse:
-                    best_sse = res[5]
-                    best = res
-        _, z_arr, _, f_base, p_cur, _ = best
-        z_cur = f_base / max(p_cur, 1e-4)
+        az_opt, ap_opt, sf_opt = _optimize_croston_block_l1_nb(y)
+        z_arr, f_base, p_cur, z_cur = _croston_right_censored(y, az_opt, ap_opt, sf_opt)
     elif method == "tsb":
-        best_sse = 1e30
+        best_sse = np.inf
         best = None
         for ad in (0.04, 0.10, 0.22):
             for ap in (0.03, 0.08, 0.18, 0.35):
                 res = _tsb_core_nb(y, ad, ap)
-                if res[6] < best_sse:
+                if best is None or (np.isfinite(res[6]) and res[6] < best_sse):
                     best_sse = res[6]
                     best = res
         _, z_arr, _, f_base, p_cur, z_cur, _ = best
     elif method == "adida":
         adi = max(1, int(round(n / max(float(np.sum(y > 0.0)), 1.0))))
         adi = min(adi, max(1, n // 4))
-        best_sse = 1e30
+        best_sse = np.inf
         best = None
         for al in (0.05, 0.15, 0.30, 0.50):
             res = _adida_core_nb(y, adi, al)
-            if res[2] < best_sse:
+            if best is None or (np.isfinite(res[2]) and res[2] < best_sse):
                 best_sse = res[2]
                 best = res
         _, f_base, _ = best
@@ -1172,7 +1272,7 @@ def _fit_intermittent_family(
             best = None
             for al in (0.08, 0.20, 0.40):
                 res = _adida_core_nb(y, ak, al)
-                if np.isfinite(res[2]) and res[2] < best_sse:
+                if best is None or (np.isfinite(res[2]) and res[2] < best_sse):
                     best_sse = res[2]
                     best = res
             if best is not None:
@@ -1183,12 +1283,18 @@ def _fit_intermittent_family(
     else:
         raise ValueError(f"Unknown intermittent method: {method!r}")
 
-    nz_y = np.flatnonzero(y > 0.0)
-    if len(nz_y) > 0:
-        trail_z = n - 1 - int(nz_y[-1])
-        if trail_z >= 4:
-            p_emp = float(np.mean(y[-min(n, 90) :] > 0.0))
-            p_cur = min(p_cur, max(p_emp, 0.002))
+    if is_croston_family:
+        # Causal recent-window empirical anchor prevents smoothing-lag drift on shifting rates
+        w_rec = min(n, max(28, 3 * H))
+        mu_rec = float(np.mean(y[-w_rec:]))
+        f_base = 0.80 * f_base + 0.20 * mu_rec
+    else:
+        nz_y = np.flatnonzero(y > 0.0)
+        if len(nz_y) > 0:
+            trail_z = n - 1 - int(nz_y[-1])
+            if trail_z >= 4:
+                p_emp = float(np.mean(y[-min(n, 90) :] > 0.0))
+                p_cur = min(p_cur, max(p_emp, 0.002))
 
     phase_fac = (
         _geb_phase_factors_nb(y, m, 18.0)

@@ -198,9 +198,24 @@ def test_edge_cases_short_leading_zero_and_obsolete():
         assert np.all(np.isfinite(fc.intervals))
         assert np.all(fc.intervals[:, 0] <= fc.intervals[:, 1] + 1e-9)
 
-    # IMAPA negative large-scale guard
+    # IMAPA negative large-scale guard + eradicated post-max_history all-zero tail guard across all 8 intermittent models
     fc_imapa = ConformalIMAPA().fit(y_neg).forecast(6, level=90)
     assert np.all(np.isfinite(fc_imapa.predictions))
+    y_erad = np.concatenate([rng.poisson(5, 40).astype(float), np.zeros(800)])
+    for cls in (
+        ConformalCrostonClassic,
+        ConformalCrostonOptimized,
+        ConformalCrostonSBA,
+        ConformalTSB,
+        ConformalADIDA,
+        ConformalIMAPA,
+        ConformalRenewal,
+        ConformalAutoIntermittent,
+    ):
+        fc_e = cls(season_length=7).fit(y_erad).forecast(6, level=90)
+        assert np.all(np.isfinite(fc_e.predictions))
+        assert np.all(np.isfinite(fc_e.intervals))
+        assert np.all(fc_e.predictions >= 0.0)
 
 
 def test_sklearn_clone_pickle_deepcopy():
