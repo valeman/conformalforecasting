@@ -104,14 +104,15 @@ class ForecastResult:
 
 
 @_njit(cache=True, error_model="numpy")
-def _ets_filter_nb(y, m, err_t, tr_t, sea_t, alpha, beta, gamma, phi, huber_k, ar_phi):
+def _ets_filter_nb(y, m, err_t, tr_t, sea_t, alpha, beta, gamma, phi, huber_k, ar_phi, n_pre=-1):
     n = len(y)
+    n_init = n if (n_pre <= 0 or n_pre > n) else n_pre
     yhat = np.empty(n, dtype=np.float64)
     err_raw = np.empty(n, dtype=np.float64)
     err_rel = np.empty(n, dtype=np.float64)
     s_buf = np.zeros(max(m, 1), dtype=np.float64)
 
-    k0 = min(n, max(m, 4))
+    k0 = min(n_init, max(m, 4))
     l = 0.0
     for i in range(k0):
         l += y[i]
@@ -120,7 +121,7 @@ def _ets_filter_nb(y, m, err_t, tr_t, sea_t, alpha, beta, gamma, phi, huber_k, a
     if tr_t == 0:
         b = 0.0
     elif tr_t == 1 or tr_t == 2:
-        if m > 1 and n >= 2 * m:
+        if m > 1 and n_init >= 2 * m:
             s1 = 0.0
             s2 = 0.0
             for j in range(m):
@@ -128,22 +129,26 @@ def _ets_filter_nb(y, m, err_t, tr_t, sea_t, alpha, beta, gamma, phi, huber_k, a
                 s2 += y[m + j]
             b = (s2 - s1) / (m * m)
         else:
-            b = (y[min(n - 1, k0 - 1)] - y[0]) / max(k0 - 1, 1)
+            b = (y[min(n_init - 1, k0 - 1)] - y[0]) / max(k0 - 1, 1)
     else:
         y0_pos = y[0] if abs(y[0]) > 1e-8 else 1e-8
-        rat = y[min(n - 1, k0 - 1)] / y0_pos
+        rat = y[min(n_init - 1, k0 - 1)] / y0_pos
         if rat <= 0.05 or rat >= 20.0 or not np.isfinite(rat):
             b = 1.0
         else:
             b = min(1.35, max(0.75, rat ** (1.0 / max(k0 - 1, 1))))
 
     if sea_t == 1 and m > 1:
-        k_cyc = 2 if n >= 2 * m else 1
+        k_cyc = 2 if n_init >= 2 * m else 1
         for j in range(m):
             acc = 0.0
+            cnt = 0
             for c in range(k_cyc):
-                acc += y[c * m + j]
-            s_buf[j] = acc / k_cyc - l
+                idx_c = c * m + j
+                if idx_c < n_init:
+                    acc += y[idx_c]
+                    cnt += 1
+            s_buf[j] = (acc / cnt - l) if cnt > 0 else 0.0
         sm = 0.0
         for j in range(m):
             sm += s_buf[j]
@@ -153,7 +158,7 @@ def _ets_filter_nb(y, m, err_t, tr_t, sea_t, alpha, beta, gamma, phi, huber_k, a
     elif sea_t == 2 and m > 1:
         l_safe = l if abs(l) > 1e-8 else 1.0
         for j in range(m):
-            val = (y[j] / l_safe) if j < n else 1.0
+            val = (y[j] / l_safe) if j < n_init else 1.0
             if val < 0.1 or val > 10.0 or not np.isfinite(val):
                 val = 1.0
             s_buf[j] = val
@@ -168,9 +173,9 @@ def _ets_filter_nb(y, m, err_t, tr_t, sea_t, alpha, beta, gamma, phi, huber_k, a
             s_buf[j] = 1.0 if sea_t == 2 else 0.0
 
     d0 = 0.0
-    for i in range(1, min(n, 30)):
+    for i in range(1, min(n_init, 30)):
         d0 += abs(y[i] - y[i - 1])
-    sc_e = max(d0 / max(min(n, 30) - 1, 1), 1e-9)
+    sc_e = max(d0 / max(min(n_init, 30) - 1, 1), 1e-9)
 
     loss_val = 0.0
     e_prev = 0.0
@@ -191,17 +196,26 @@ def _ets_filter_nb(y, m, err_t, tr_t, sea_t, alpha, beta, gamma, phi, huber_k, a
         mu_base = lt if sea_t == 0 else (lt + s_t if sea_t == 1 else lt * s_t)
         mu = mu_base + ar_phi * e_prev
         if not np.isfinite(mu) or abs(mu) > 1e14:
-            return yhat, err_raw, err_rel, 1e30, False
+            if t < n_init:
+                return yhat, err_raw, err_rel, 1e30, False
+            mu = l if np.isfinite(l) else y[n_init - 1]
+            mu_base = mu
 
         yhat[t] = mu
-        e = y[t] - mu
-        e_base = y[t] - mu_base
+        yt = y[t]
+        if not np.isfinite(yt):
+            err_raw[t] = 0.0
+            err_rel[t] = 0.0
+            e_prev = 0.0
+            continue
+        e = yt - mu
+        e_base = yt - mu_base
         err_raw[t] = e
         mu_denom = abs(mu) if abs(mu) > 1e-6 else 1e-6
         er = min(10.0, max(-10.0, e / mu_denom))
         err_rel[t] = er
 
-        if t >= (m if (sea_t > 0 and n > 2 * m) else 2):
+        if t >= (m if (sea_t > 0 and n_init > 2 * m) else 2):
             ev = e if err_t == 0 else er
             if huber_k > 0.0 and err_t == 0:
                 delta = 2.5 * sc_e
@@ -300,12 +314,17 @@ def _phase_vol_loop_nb(eraw, m, flr, ph_sc_in):
 
 
 @_njit(cache=True, error_model="numpy")
-def _seas_es_loop_nb(full, S):
+def _seas_es_loop_nb(full, S, n_pre=-1):
     n = len(full)
+    n_init = n if (n_pre <= 0 or n_pre > n) else n_pre
     yhat = np.empty(n, dtype=np.float64)
     ph_lvl = np.empty(S, dtype=np.float64)
+    mu_pre = 0.0
+    for i in range(n_init):
+        mu_pre += full[i]
+    mu_pre /= max(n_init, 1)
     for j in range(S):
-        ph_lvl[j] = full[j]
+        ph_lvl[j] = full[j] if j < n_init else mu_pre
     for t in range(n):
         ph = t % S
         yhat[t] = ph_lvl[ph]
@@ -535,11 +554,12 @@ def _ets_fit_refined_nb(y, m, err_t, tr_t, sea_t, huber_k, use_ar):
 
 
 @_njit(cache=True, error_model="numpy")
-def _vol_standardize(e_arr, lam, winsor_k, z_clip, floor):
+def _vol_standardize(e_arr, lam, winsor_k, z_clip, floor, n_pre=-1):
     n = len(e_arr)
+    n_init = n if (n_pre <= 0 or n_pre > n) else n_pre
     z = np.empty(n, dtype=np.float64)
     s_arr = np.empty(n + 1, dtype=np.float64)
-    k0 = min(n, 40)
+    k0 = min(n_init, 40)
     s0 = 0.0
     for i in range(k0):
         s0 += abs(e_arr[i])
@@ -680,12 +700,13 @@ def _detect_super_season(h: np.ndarray, m_decl: int) -> int:
     return best_lag
 
 
-def _causal_mstl_decompose(full: np.ndarray, periods: tuple[int, ...]) -> tuple[np.ndarray, np.ndarray]:
+def _causal_mstl_decompose(full: np.ndarray, periods: tuple[int, ...], n_pre: int = -1) -> tuple[np.ndarray, np.ndarray]:
     """Strictly causal sequential multi-seasonal decomposition (shortest period first)."""
     n = len(full)
+    n_init = n if (n_pre <= 0 or n_pre > n) else n_pre
     K = len(periods)
     s_bufs: list[np.ndarray] = []
-    max_init = min(n, 2 * periods[-1])
+    max_init = min(n_init, 2 * periods[-1])
     rem = full[:max_init].copy()
     for S in periods:
         k_init = min(len(rem), 2 * S)
@@ -756,11 +777,19 @@ class _ETSExpert:
         self.cfg = cfg
         self.cv_wis: float = np.nan
         self._hist: list[float] = []
+        self._max_hist: int = 1000
         self._params: Any = None
         self._active: bool = False
 
     def fit(self, h: np.ndarray) -> bool:
         self._hist = [float(v) for v in h]
+        m_cfg = max(
+            int(self.cfg.get("m", 1) or 1),
+            int(self.cfg.get("S", 1) or 1),
+            int(self.cfg.get("m_decl", 1) or 1),
+            max((int(p) for p in (self.cfg.get("periods") or (1,))), default=1),
+        )
+        self._max_hist = max(1000, 2 * m_cfg + 40)
         n_p = len(h)
         if n_p < 6:
             return False
@@ -981,14 +1010,14 @@ class _ETSExpert:
                 ])
             else:
                 full = np.concatenate([y_pre, y_pad])
-            yhat, eraw, erel, _, ok = _ets_filter_nb(full, m, err_u, tr_u, sea_u, ap, bp, gp, phip, huber_k, arp)
+            yhat, eraw, erel, _, ok = _ets_filter_nb(full, m, err_u, tr_u, sea_u, ap, bp, gp, phip, huber_k, arp, n_p)
             if not ok:
                 lv = float(y_pre[-1])
                 return np.full((A, B), lv), np.full((A, B), lv), np.full(B, lv)
             use_rel = err_u == 1 and tf == "none"
             esrc = erel if use_rel else eraw
             flr = 1e-6 if use_rel else max(1e-12, 1e-10 * float(np.mean(np.abs(full[:n_p]))))
-            z_all, s_all = _vol_standardize(esrc, lam_v, 4.0, 20.0, flr)
+            z_all, s_all = _vol_standardize(esrc, lam_v, 4.0, 20.0, flr, n_p)
             qv = _safe_quantile(z_all[:n_p][-400:], q_lv)
             mu_b = yhat[n_p : n_p + B]
             sc_b = s_all[n_p : n_p + B]
@@ -1014,7 +1043,7 @@ class _ETSExpert:
             yhat[1:] = full[:-1]
             eraw = full - yhat
             flr = max(1e-12, 1e-10 * float(np.mean(np.abs(y_pre))))
-            z_all, s_all = _vol_standardize(eraw, lam_v, 4.0, 20.0, flr)
+            z_all, s_all = _vol_standardize(eraw, lam_v, 4.0, 20.0, flr, n_p)
             qv = _safe_quantile(z_all[1:n_p][-400:], q_lv)
             mu_b = yhat[n_p : n_p + B]
             sc_b = s_all[n_p : n_p + B]
@@ -1032,15 +1061,19 @@ class _ETSExpert:
                 else np.concatenate([y_pre, y_pad])
             )
             s_idx = np.zeros(m, dtype=np.float64)
-            mu0 = float(np.mean(full[: 2 * m]))
+            k_init = min(n_p, 2 * m)
+            mu0 = float(np.mean(full[:k_init]))
             for j in range(m):
-                s_idx[j] = 0.5 * (full[j] + full[m + j]) - mu0
+                if j + m < k_init:
+                    s_idx[j] = 0.5 * (full[j] + full[m + j]) - mu0
+                elif j < k_init:
+                    s_idx[j] = full[j] - mu0
             s_idx -= float(np.mean(s_idx))
             s_hat, y_adj = _stlf_loop_nb(full, m, s_idx, mu0)
-            yhat_a, eraw, _, _, _ = _ets_filter_nb(y_adj, 1, 0, 2, 0, ap, bp, 0.0, phip, 0.0, arp)
+            yhat_a, eraw, _, _, _ = _ets_filter_nb(y_adj, 1, 0, 2, 0, ap, bp, 0.0, phip, 0.0, arp, n_p)
             yhat = yhat_a + s_hat
             flr = max(1e-12, 1e-10 * float(np.mean(np.abs(full[:n_p]))))
-            z_all, s_all = _vol_standardize(eraw, lam_v, 4.0, 20.0, flr)
+            z_all, s_all = _vol_standardize(eraw, lam_v, 4.0, 20.0, flr, n_p)
             qv = _safe_quantile(z_all[m:n_p][-400:], q_lv)
             mu_b = yhat[n_p : n_p + B]
             sc_b = s_all[n_p : n_p + B]
@@ -1056,7 +1089,7 @@ class _ETSExpert:
         if self.kind == "phase_vol":
             m, ap, bp, gp, phip, arp = self._params
             full = np.concatenate([y_pre, y_pad])
-            yhat, eraw, _, _, _ = _ets_filter_nb(full, m, 0, 2, 1, ap, bp, gp, phip, 0.0, arp)
+            yhat, eraw, _, _, _ = _ets_filter_nb(full, m, 0, 2, 1, ap, bp, gp, phip, 0.0, arp, n_p)
             flr = max(1e-12, 1e-10 * float(np.mean(np.abs(y_pre))))
             g_sc = max(float(np.mean(np.abs(eraw[m:n_p]))), flr) if n_p > m else flr
             ph_sc = np.full(m, g_sc)
@@ -1077,13 +1110,17 @@ class _ETSExpert:
         if self.kind == "seas_es":
             (S,) = self._params
             full = np.concatenate([y_pre, y_pad])
-            yhat = _seas_es_loop_nb(full, S)
+            yhat = _seas_es_loop_nb(full, S, n_p)
             eraw = full - yhat
             flr = max(1e-12, 1e-10 * float(np.mean(np.abs(y_pre))))
-            z_all, s_all = _vol_standardize(eraw[S:], 0.15, 4.0, 20.0, flr)
-            z_pad = np.concatenate([np.zeros(S), z_all])
-            s_pad = np.concatenate([np.full(S, s_all[0]), s_all])
-            qv_g = _safe_quantile(z_pad[S:n_p][-400:], q_lv)
+            if n_p > S:
+                z_all, s_all = _vol_standardize(eraw[S:], 0.15, 4.0, 20.0, flr, n_p - S)
+                z_pad = np.concatenate([np.zeros(S), z_all])
+                s_pad = np.concatenate([np.full(S, s_all[0]), s_all])
+                qv_g = _safe_quantile(z_pad[S:n_p][-400:], q_lv)
+            else:
+                z_pad, s_pad = _vol_standardize(eraw, 0.15, 4.0, 20.0, flr, n_p)
+                qv_g = _safe_quantile(z_pad[:n_p][-400:], q_lv)
             lo = np.empty((A, B))
             hi = np.empty((A, B))
             pt = np.empty(B)
@@ -1107,7 +1144,7 @@ class _ETSExpert:
         if self.kind == "ets_mar":
             m, sea_t, ap, bp, gp, phip = self._params
             full = np.concatenate([y_pre, y_pad])
-            yhat_b, e_b, _, _, _ = _ets_filter_nb(full, m if sea_t else 1, 0, 2, sea_t, ap, bp, gp, phip, 0.0, 0.0)
+            yhat_b, e_b, _, _, _ = _ets_filter_nb(full, m if sea_t else 1, 0, 2, sea_t, ap, bp, gp, phip, 0.0, 0.0, n_p)
             lags = [l for l in (1, 2, 3) if l < n_p - 8]
             if not lags:
                 lags = [1]
@@ -1140,7 +1177,7 @@ class _ETSExpert:
                     adj = 0.0
                 yhat[t] = yhat_b[t] + adj
                 e_corr[t] = float(full[t]) - yhat[t]
-            z_all, s_all = _vol_standardize(e_corr, lam_v, 4.0, 20.0, flr)
+            z_all, s_all = _vol_standardize(e_corr, lam_v, 4.0, 20.0, flr, n_p)
             qv = _safe_quantile(z_all[max_l:n_p][-400:], q_lv)
             mu_b = yhat[n_p : n_p + B]
             sc_b = s_all[n_p : n_p + B]
@@ -1157,11 +1194,11 @@ class _ETSExpert:
                 if ls
                 else np.concatenate([y_pre, y_pad])
             )
-            yhat, _, _, _, _ = _ets_filter_nb(full, 1, 0, 0, 0, ap, 0.0, 0.0, 1.0, 0.0, 0.0)
+            yhat, _, _, _, _ = _ets_filter_nb(full, 1, 0, 0, 0, ap, 0.0, 0.0, 1.0, 0.0, 0.0, n_p)
             yhat = yhat + drift
             eraw = full - yhat
             flr = max(1e-12, 1e-10 * float(np.mean(np.abs(full[:n_p]))))
-            z_all, s_all = _vol_standardize(eraw, lam_v, 4.0, 20.0, flr)
+            z_all, s_all = _vol_standardize(eraw, lam_v, 4.0, 20.0, flr, n_p)
             qv = _safe_quantile(z_all[:n_p][-400:], q_lv)
             mu_b = yhat[n_p : n_p + B]
             sc_b = s_all[n_p : n_p + B]
@@ -1238,11 +1275,11 @@ class _ETSExpert:
                 if ls
                 else np.concatenate([y_pre, y_pad])
             )
-            y_adj, s_hat = _causal_mstl_decompose(full, periods)
-            yhat_a, eraw, _, _, _ = _ets_filter_nb(y_adj, 1, 0, 2, 0, ap, bp, 0.0, phip, 0.0, arp)
+            y_adj, s_hat = _causal_mstl_decompose(full, periods, n_p)
+            yhat_a, eraw, _, _, _ = _ets_filter_nb(y_adj, 1, 0, 2, 0, ap, bp, 0.0, phip, 0.0, arp, n_p)
             yhat = yhat_a + s_hat
             flr = max(1e-12, 1e-10 * float(np.mean(np.abs(full[:n_p]))))
-            z_all, s_all = _vol_standardize(eraw, lam_v, 4.0, 20.0, flr)
+            z_all, s_all = _vol_standardize(eraw, lam_v, 4.0, 20.0, flr, n_p)
             st_i = periods[0] if n_p > periods[0] + 4 else 0
             qv = _safe_quantile(z_all[st_i:n_p][-400:], q_lv)
             mu_b = yhat[n_p : n_p + B]
@@ -1308,8 +1345,9 @@ class _ETSExpert:
         for v in y_new:
             if np.isfinite(v):
                 self._hist.append(float(v))
-        if len(self._hist) > 1200:
-            self._hist = self._hist[-1000:]
+        mh = getattr(self, "_max_hist", 1000)
+        if len(self._hist) > mh + 200:
+            self._hist = self._hist[-mh:]
 
 
 # ----------------------------------------------------------- Public forecasters

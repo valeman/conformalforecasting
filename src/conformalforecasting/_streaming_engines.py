@@ -57,7 +57,7 @@ def _phase_vol_loop_nb(eraw, m, flr, ph_sc_in):
 
 
 @_njit(cache=True, error_model="numpy")
-def _vol_standardize(e_arr, lam, winsor_k, z_clip, floor):
+def _vol_standardize(e_arr, lam, winsor_k, z_clip, floor, n_pre=-1):
     """Strictly causal dual-timescale EWMA volatility standardization.
 
     Tracks a winsorized slow EWMA alongside a consecutive-shock gated fast EWMA:
@@ -66,9 +66,10 @@ def _vol_standardize(e_arr, lam, winsor_k, z_clip, floor):
     engage the fast scale immediately and calm drops pull scale back smoothly.
     """
     n = len(e_arr)
+    n_init = n if (n_pre <= 0 or n_pre > n) else n_pre
     z = np.empty(n, dtype=np.float64)
     s_arr = np.empty(n + 1, dtype=np.float64)
-    k0 = min(n, 40)
+    k0 = min(n_init, 40)
     s0 = 0.0
     for i in range(k0):
         s0 += abs(e_arr[i])
@@ -321,9 +322,10 @@ def _conformal_quantiles(
 
 
 @_njit(cache=True, error_model="numpy")
-def _sarima_filter_1step_nb(y, m, d, D, phi1, th1, Th1, drift_alpha, huber_k):
+def _sarima_filter_1step_nb(y, m, d, D, phi1, th1, Th1, drift_alpha, huber_k, n_pre=-1):
     """Strictly causal 1-step SARIMA(1,d,1)(0,D,1)_m filter with optional adaptive EWMA drift."""
     n = len(y)
+    n_init = n if (n_pre <= 0 or n_pre > n) else n_pre
     yhat = np.empty(n, dtype=np.float64)
     eraw = np.empty(n, dtype=np.float64)
     eps = np.zeros(n, dtype=np.float64)
@@ -343,7 +345,7 @@ def _sarima_filter_1step_nb(y, m, d, D, phi1, th1, Th1, drift_alpha, huber_k):
             z[t] = y[t]
 
     d0 = 0.0
-    c_d = min(n, 30)
+    c_d = min(n_init, 30)
     for i in range(1, c_d):
         d0 += abs(y[i] - y[i - 1])
     sc_h = max(d0 / max(c_d - 1, 1), 1e-10)
@@ -605,13 +607,14 @@ def _rls_sar_1step_nb(y, lags, diff_d, lam_rls, ridge0, n_pre):
 
 
 @_njit(cache=True, error_model="numpy")
-def _mfles_orthogonal_es_1step_nb(y, periods, K_arr, alpha, beta, phi, gamma_f, ar_phi, huber_k):
+def _mfles_orthogonal_es_1step_nb(y, periods, K_arr, alpha, beta, phi, gamma_f, ar_phi, huber_k, n_pre=-1):
     """Pure MFLES-ES: Orthogonal Fourier multi-seasonality + Damped Local Linear Trend + Huber-ES + AR(1).
 
     Guaranteed unconditionally stable (orthogonal rotation matrices + damped trend + bounded AR).
     ZERO matrix inversion, ZERO covariance windup, ZERO global-regression trend lag!
     """
     n = len(y)
+    n_init = n if (n_pre <= 0 or n_pre > n) else n_pre
     yhat = np.empty(n, dtype=np.float64)
     eraw = np.empty(n, dtype=np.float64)
 
@@ -633,7 +636,7 @@ def _mfles_orthogonal_es_1step_nb(y, periods, K_arr, alpha, beta, phi, gamma_f, 
                 sin_w[ih] = math.sin(om)
                 ih += 1
 
-    k0 = min(n, 8)
+    k0 = min(n_init, 8)
     l = 0.0
     for i in range(k0):
         l += y[i]
@@ -645,7 +648,7 @@ def _mfles_orthogonal_es_1step_nb(y, periods, K_arr, alpha, beta, phi, gamma_f, 
     g_eff = gamma_f / max(float(n_harm), 1.0)
 
     d0 = 0.0
-    c_d = min(n, 30)
+    c_d = min(n_init, 30)
     for i in range(1, c_d):
         d0 += abs(y[i] - y[i - 1])
     sc_h = max(d0 / max(c_d - 1, 1), 1e-10)
@@ -991,26 +994,31 @@ def _mfles_level_fourier_spd_nb(y, periods, K_arr, ar_p, lam_rls, ridge0, n_pre)
 
 
 @_njit(cache=True, error_model="numpy")
-def _theta_1step_nb(y, m, sea_mode, theta, dynamic, alpha, phi, huber_k, ar_phi):
+def _theta_1step_nb(y, m, sea_mode, theta, dynamic, alpha, phi, huber_k, ar_phi, n_pre=-1):
     """Strictly causal 1-step Fiorucci et al. (2016) STM/OTM/DSTM/DOTM with optional AR(1) error."""
     n = len(y)
+    n_init = n if (n_pre <= 0 or n_pre > n) else n_pre
     yhat = np.empty(n, dtype=np.float64)
     eraw = np.empty(n, dtype=np.float64)
     s_buf = np.zeros(max(m, 1), dtype=np.float64)
 
-    k0 = min(n, max(m, 4))
+    k0 = min(n_init, max(m, 4))
     l0 = 0.0
     for i in range(k0):
         l0 += y[i]
     l0 /= max(k0, 1)
 
     if sea_mode == 1 and m > 1:
-        k_cyc = 2 if n >= 2 * m else 1
+        k_cyc = 2 if n_init >= 2 * m else 1
         for j in range(m):
             acc = 0.0
+            cnt = 0
             for c in range(k_cyc):
-                acc += y[c * m + j]
-            s_buf[j] = acc / k_cyc - l0
+                idx_c = c * m + j
+                if idx_c < n_init:
+                    acc += y[idx_c]
+                    cnt += 1
+            s_buf[j] = (acc / cnt - l0) if cnt > 0 else 0.0
         sm = 0.0
         for j in range(m):
             sm += s_buf[j]
@@ -1020,7 +1028,7 @@ def _theta_1step_nb(y, m, sea_mode, theta, dynamic, alpha, phi, huber_k, ar_phi)
     elif sea_mode == 2 and m > 1:
         l_safe = l0 if abs(l0) > 1e-8 else 1.0
         for j in range(m):
-            val = (y[j] / l_safe) if j < n else 1.0
+            val = (y[j] / l_safe) if j < n_init else 1.0
             if val < 0.1 or val > 10.0 or not np.isfinite(val):
                 val = 1.0
             s_buf[j] = val
@@ -1047,7 +1055,7 @@ def _theta_1step_nb(y, m, sea_mode, theta, dynamic, alpha, phi, huber_k, ar_phi)
     prev_e = 0.0
 
     d0 = 0.0
-    c_d = min(n, 30)
+    c_d = min(n_init, 30)
     for i in range(1, c_d):
         d0 += abs(y[i] - y[i - 1])
     sc_h = max(d0 / max(c_d - 1, 1), 1e-10)
@@ -1384,9 +1392,9 @@ class _StreamExpert:
         if self.kind == "sarima":
             m, d, D, bp, bt, bT, drift_a, hk, tf, bounds = self._params
             full = np.concatenate([self._apply_tf(y_pre, tf), self._apply_tf(y_pad, tf)])
-            yhat, eraw, _, _ = _sarima_filter_1step_nb(full, m, d, D, bp, bt, bT, drift_a, hk)
+            yhat, eraw, _, _ = _sarima_filter_1step_nb(full, m, d, D, bp, bt, bT, drift_a, hk, n_p)
             flr = max(1e-12, 1e-10 * float(np.mean(np.abs(full[:n_p]))))
-            z_all, s_all = _vol_standardize(eraw, lam_v, 4.0, 20.0, flr)
+            z_all, s_all = _vol_standardize(eraw, lam_v, 4.0, 20.0, flr, n_p)
             st_i = min(n_p - 4, max(d + (2 * m if D > 0 and m > 1 else 0) + 2, 4)) if n_p > 8 else 0
             qv = _conformal_quantiles(z_all[st_i:n_p][-self.z_win:], q_lv, self.q_rule)
             mu_b = yhat[n_p : n_p + B]
@@ -1399,7 +1407,7 @@ class _StreamExpert:
         if self.kind == "sarima_phase":
             m, bp, bt, bT = self._params
             full = np.concatenate([y_pre, y_pad])
-            yhat, eraw, _, _ = _sarima_filter_1step_nb(full, m, 1, 1, bp, bt, bT, 0.0, 5.0)
+            yhat, eraw, _, _ = _sarima_filter_1step_nb(full, m, 1, 1, bp, bt, bT, 0.0, 5.0, n_p)
             flr = max(1e-12, 1e-10 * float(np.mean(np.abs(y_pre))))
             g_sc = max(float(np.mean(np.abs(eraw[m:n_p]))), flr) if n_p > m else flr
             ph_sc = np.full(m, g_sc)
@@ -1422,7 +1430,7 @@ class _StreamExpert:
             full = np.concatenate([self._apply_tf(y_pre, tf), self._apply_tf(y_pad, tf)])
             yhat, eraw = _rls_sar_1step_nb(full, lags, diff_d, lam_rls, ridge0, n_p)
             flr = max(1e-12, 1e-10 * float(np.mean(np.abs(full[:n_p]))))
-            z_all, s_all = _vol_standardize(eraw, lam_v, 4.0, 20.0, flr)
+            z_all, s_all = _vol_standardize(eraw, lam_v, 4.0, 20.0, flr, n_p)
             max_l = int(np.max(lags)) + diff_d + 4
             st_i = min(n_p - 4, max_l) if n_p > 8 else 0
             qv = _conformal_quantiles(z_all[st_i:n_p][-self.z_win:], q_lv, self.q_rule)
@@ -1441,7 +1449,7 @@ class _StreamExpert:
             yhat[1:] = full[:-1]
             eraw = full - yhat
             flr = max(1e-12, 1e-10 * float(np.mean(np.abs(y_pre))))
-            z_all, s_all = _vol_standardize(eraw[1:], lv_rw, 4.0, 20.0, flr)
+            z_all, s_all = _vol_standardize(eraw[1:], lv_rw, 4.0, 20.0, flr, max(n_p - 1, 1))
             qv = _conformal_quantiles(z_all[: max(n_p - 1, 1)][-400:], q_lv, self.q_rule)
             mu_b = yhat[n_p : n_p + B]
             sc_b = s_all[n_p - 1 : n_p - 1 + B]
@@ -1474,9 +1482,9 @@ class _StreamExpert:
         if self.kind == "mfles_es":
             periods, K_arr, ba, bb, bp, bg, bar, hk, tf, bounds = self._params
             full = np.concatenate([self._apply_tf(y_pre, tf), self._apply_tf(y_pad, tf)])
-            yhat, eraw, _, _ = _mfles_orthogonal_es_1step_nb(full, periods, K_arr, ba, bb, bp, bg, bar, hk)
+            yhat, eraw, _, _ = _mfles_orthogonal_es_1step_nb(full, periods, K_arr, ba, bb, bp, bg, bar, hk, n_p)
             flr = max(1e-12, 1e-10 * float(np.mean(np.abs(full[:n_p]))))
-            z_all, s_all = _vol_standardize(eraw, lam_v, 4.0, 20.0, flr)
+            z_all, s_all = _vol_standardize(eraw, lam_v, 4.0, 20.0, flr, n_p)
             st_i = min(n_p - 2, 6) if n_p > 8 else 0
             qv = _conformal_quantiles(z_all[st_i:n_p][-400:], q_lv, self.q_rule)
             mu_b = yhat[n_p : n_p + B]
@@ -1489,7 +1497,7 @@ class _StreamExpert:
         if self.kind == "mfles_es_phase":
             m, periods, K_arr, ba, bb, bp, bg, bar = self._params
             full = np.concatenate([y_pre, y_pad])
-            yhat, eraw, _, _ = _mfles_orthogonal_es_1step_nb(full, periods, K_arr, ba, bb, bp, bg, bar, 5.0)
+            yhat, eraw, _, _ = _mfles_orthogonal_es_1step_nb(full, periods, K_arr, ba, bb, bp, bg, bar, 5.0, n_p)
             flr = max(1e-12, 1e-10 * float(np.mean(np.abs(y_pre))))
             g_sc = max(float(np.mean(np.abs(eraw[m:n_p]))), flr) if n_p > m else flr
             ph_sc = np.full(m, g_sc)
@@ -1512,7 +1520,7 @@ class _StreamExpert:
             full = np.concatenate([self._apply_tf(y_pre, tf), self._apply_tf(y_pad, tf)])
             yhat, eraw = _mfles_level_fourier_spd_nb(full, periods, K_arr, ar_p, lam_rls, ridge0, n_p)
             flr = max(1e-12, 1e-10 * float(np.mean(np.abs(full[:n_p]))))
-            z_all, s_all = _vol_standardize(eraw, lam_v, 4.0, 20.0, flr)
+            z_all, s_all = _vol_standardize(eraw, lam_v, 4.0, 20.0, flr, n_p)
             st_i = min(n_p - 4, max(ar_p + 6, 10)) if n_p > 12 else 0
             qv = _conformal_quantiles(z_all[st_i:n_p][-400:], q_lv, self.q_rule)
             mu_b = yhat[n_p : n_p + B]
@@ -1527,7 +1535,7 @@ class _StreamExpert:
             full = np.concatenate([self._apply_tf(y_pre, tf), self._apply_tf(y_pad, tf)])
             yhat, eraw = _mfles_diff_fourier_spd_nb(full, periods, K_arr, lam_rls, ridge0, n_p)
             flr = max(1e-12, 1e-10 * float(np.mean(np.abs(full[:n_p]))))
-            z_all, s_all = _vol_standardize(eraw, lam_v, 4.0, 20.0, flr)
+            z_all, s_all = _vol_standardize(eraw, lam_v, 4.0, 20.0, flr, n_p)
             st_i = min(n_p - 4, 10) if n_p > 12 else 0
             qv = _conformal_quantiles(z_all[st_i:n_p][-400:], q_lv, self.q_rule)
             mu_b = yhat[n_p : n_p + B]
@@ -1540,9 +1548,9 @@ class _StreamExpert:
         if self.kind == "theta_1step":
             m, sea_mode, bth, dyn, ba, phi, hk, bar, tf, bounds = self._params
             full = np.concatenate([self._apply_tf(y_pre, tf), self._apply_tf(y_pad, tf)])
-            yhat, eraw, _, _ = _theta_1step_nb(full, m, sea_mode, bth, dyn, ba, phi, hk, bar)
+            yhat, eraw, _, _ = _theta_1step_nb(full, m, sea_mode, bth, dyn, ba, phi, hk, bar, n_p)
             flr = max(1e-12, 1e-10 * float(np.mean(np.abs(full[:n_p]))))
-            z_all, s_all = _vol_standardize(eraw, lam_v, 4.0, 20.0, flr)
+            z_all, s_all = _vol_standardize(eraw, lam_v, 4.0, 20.0, flr, n_p)
             st_i = min(n_p - 4, max(2 * m if (sea_mode > 0 and m > 1) else 6, 6)) if n_p > 10 else 0
             qv = _conformal_quantiles(z_all[st_i:n_p][-400:], q_lv, self.q_rule)
             mu_b = yhat[n_p : n_p + B]
@@ -1555,7 +1563,7 @@ class _StreamExpert:
         if self.kind == "theta_phase":
             m, bth, ba, bar = self._params
             full = np.concatenate([y_pre, y_pad])
-            yhat, eraw, _, _ = _theta_1step_nb(full, m, 1, bth, True, ba, 0.92, 5.0, bar)
+            yhat, eraw, _, _ = _theta_1step_nb(full, m, 1, bth, True, ba, 0.92, 5.0, bar, n_p)
             flr = max(1e-12, 1e-10 * float(np.mean(np.abs(y_pre))))
             g_sc = max(float(np.mean(np.abs(eraw[m:n_p]))), flr) if n_p > m else flr
             ph_sc = np.full(m, g_sc)
