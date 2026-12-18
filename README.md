@@ -1,5 +1,8 @@
 <div align="center">
 
+> **Official Conformal Prediction Hub:** **[ConformalPrediction.com](https://conformalprediction.com/)** — Books, Blazing-Fast `pyconformal` & `conformalforecasting`, Guides, 24-Question FAQ, Audited Literature Directory (`/awesome/`) & Live Benchmarks ([ConformalBenchmark.org](https://conformalbenchmark.org/)).
+
+
 # ConformalForecasting
 
 **Blazing-Fast, Distribution-Free Probabilistic Time-Series Forecasting**
