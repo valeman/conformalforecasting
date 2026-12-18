@@ -75,7 +75,7 @@ from conformalforecasting.metrics import (
 )
 from conformalforecasting.panel import ConformalForecast
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 __all__ = [
     "__version__",
