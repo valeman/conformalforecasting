@@ -73,7 +73,14 @@ from conformalforecasting.metrics import (
     smape,
     wis,
 )
+from conformalforecasting.nbeats import (
+    ConformalNBEATS,
+    ConformalNBEATSConfig,
+    ConformalNHITS,
+    ConformalNHITSConfig,
+)
 from conformalforecasting.panel import ConformalForecast
+from conformalforecasting.scum import ConformalAutoCES, ConformalSCUM
 
 __version__ = "0.4.1"
 
@@ -94,12 +101,14 @@ __all__ = [
     "wis",
     "crps",
     "fva_lead_time",
-    # Flagship unified & Auto* family (5 models)
+    # Flagship unified & Auto* family (7 models)
     "ConformalAutoForecast",
     "ConformalAutoARIMA",
     "ConformalAutoTheta",
     "ConformalAutoMFLES",
     "ConformalAutoTBATS",
+    "ConformalAutoCES",
+    "ConformalSCUM",
     # Complete Hyndman ETS & Decomposition family (10 models)
     "ConformalAutoETS",
     "ConformalSES",
@@ -120,4 +129,9 @@ __all__ = [
     "ConformalIMAPA",
     "ConformalRenewal",
     "ConformalAutoIntermittent",
+    # Analytical Neural-Basis Conformal family (N-BEATS / N-HiTS, pure NumPy)
+    "ConformalNBEATS",
+    "ConformalNBEATSConfig",
+    "ConformalNHITS",
+    "ConformalNHITSConfig",
 ]
