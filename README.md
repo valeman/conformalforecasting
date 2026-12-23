@@ -1,6 +1,7 @@
 <div align="center">
 
-> **Official Conformal Prediction Hub:** **[ConformalPrediction.com](https://conformalprediction.com/)** — Books, Blazing-Fast `pyconformal` & `conformalforecasting`, Guides, 24-Question FAQ, Audited Literature Directory (`/awesome/`) & Live Benchmarks ([ConformalBenchmark.org](https://conformalbenchmark.org/)).
+> **Official Conformal Prediction Hub:** **[ConformalPrediction.com](https://conformalprediction.com/)** — Books, Blazing-Fast `pyconformal` & `conformalforecasting`, Guides, 24-Question FAQ, Audited Literature Directory (`/awesome/`) & Live Benchmarks ([ConformalBenchmark.org](https://conformalbenchmark.org/)).  
+> **Free 28-Page Book Samplers:** [Probabilistic Forecasting with Conformal Prediction in Python ↓](https://conformalprediction.com/samples/probabilistic-forecasting-with-conformal-prediction-sample.pdf) · [Applied Conformal Prediction ↓](https://conformalprediction.com/samples/applied-conformal-prediction-sample.pdf)
 
 
 # ConformalForecasting
