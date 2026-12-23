@@ -31,7 +31,6 @@ except Exception:
         return _dec
 
 
-
 @_njit(cache=True, error_model="numpy")
 def _phase_vol_loop_nb(eraw, m, flr, ph_sc_in):
     n = len(eraw)
@@ -264,6 +263,274 @@ def _quick_cv_wis(
 
 # ----------------------------------------------------------- Conformal Quantile Rules
 
+_RECENCY_W_CACHE: dict[tuple[int, float], np.ndarray] = {}
+_RECENCY_UNW_CACHE: dict[tuple[bytes, float], np.ndarray] = {}
+
+
+@_njit(cache=True, error_model="numpy")
+def _conformal_quantiles_split_exact_nb(z, q_lv):
+    n = len(z)
+    m = len(q_lv)
+    out = np.empty(m, dtype=np.float64)
+    if n == 0:
+        for i in range(m):
+            out[i] = 0.0
+        return out
+    zs = np.sort(z)
+    med = 0.5 * (zs[n // 2 - 1] + zs[n // 2]) if (n % 2 == 0) else zs[n // 2]
+    for i in range(m):
+        t = q_lv[i]
+        if t > 0.5:
+            k = int(math.ceil((n + 1) * t - 1e-12)) - 1
+            if k < 0:
+                k = 0
+            elif k >= n:
+                k = n - 1
+            out[i] = zs[k]
+        elif t < 0.5:
+            k = int(math.floor((n + 1) * t + 1e-12)) - 1
+            if k < 0:
+                k = 0
+            elif k >= n:
+                k = n - 1
+            out[i] = zs[k]
+        else:
+            out[i] = med
+    return out
+
+
+@_njit(cache=True, error_model="numpy")
+def _conformal_quantiles_split_sym_nb(z, q_lv):
+    n = len(z)
+    m = len(q_lv)
+    out = np.empty(m, dtype=np.float64)
+    if n == 0:
+        for i in range(m):
+            out[i] = 0.0
+        return out
+    zs = np.sort(z)
+    med = 0.5 * (zs[n // 2 - 1] + zs[n // 2]) if (n % 2 == 0) else zs[n // 2]
+    az = np.empty(n, dtype=np.float64)
+    for j in range(n):
+        az[j] = abs(z[j] - med)
+    az.sort()
+    for i in range(m):
+        t = q_lv[i]
+        if abs(t - 0.5) < 1e-9:
+            out[i] = med
+        else:
+            cov_lv = abs(2.0 * t - 1.0)
+            k = int(math.ceil((n + 1) * cov_lv - 1e-12)) - 1
+            if k < 0:
+                k = 0
+            elif k >= n:
+                k = n - 1
+            rad = az[k]
+            out[i] = med + rad if t > 0.5 else med - rad
+    return out
+
+
+@_njit(cache=True, error_model="numpy")
+def _tsb_1step_nb(full, p_d, z_d):
+    n = len(full)
+    yhat = np.empty(n, dtype=np.float64)
+    for t in range(n):
+        yhat[t] = p_d * z_d
+        v = full[t]
+        yt = v if np.isfinite(v) else 0.0
+        if yt > 1e-12:
+            p_d = 0.15 + 0.85 * p_d
+            z_d = 0.15 * yt + 0.85 * z_d
+        else:
+            p_d *= 0.85
+    return yhat
+
+
+@_njit(cache=True, error_model="numpy")
+def _hedge_weights_nb(S, cnt, S_sl, cnt_sl, prior, eta_v, dmix, pn):
+    nq, K = S.shape
+    W = np.empty((nq, K), dtype=np.float64)
+    if K == 1:
+        for q in range(nq):
+            W[q, 0] = 1.0
+        return W
+
+    prior_sum = 0.0
+    for k in range(K):
+        prior_sum += prior[k]
+    if prior_sum < 1e-12:
+        prior_sum = 1e-12
+
+    E = np.empty((nq, K), dtype=np.float64)
+    E_sl = np.empty((nq, K), dtype=np.float64)
+    pos = np.empty(nq, dtype=np.bool_)
+
+    for q in range(nq):
+        best_l = np.inf
+        best_sl = np.inf
+        for k in range(K):
+            if cnt[q, k] > 0.0:
+                c = cnt[q, k] if cnt[q, k] > 1e-12 else 1e-12
+                ml = S[q, k] / c
+                if ml < best_l:
+                    best_l = ml
+            if cnt_sl[q, k] > 0.0:
+                cs = cnt_sl[q, k] if cnt_sl[q, k] > 1e-12 else 1e-12
+                ms = S_sl[q, k] / cs
+                if ms < best_sl:
+                    best_sl = ms
+
+        is_pos = np.isfinite(best_l) and (best_l > 0.0)
+        pos[q] = is_pos
+        is_pos_sl = np.isfinite(best_sl) and (best_sl > 0.0)
+        for k in range(K):
+            if cnt[q, k] > 0.0:
+                c = cnt[q, k] if cnt[q, k] > 1e-12 else 1e-12
+                ml = S[q, k] / c
+                if is_pos:
+                    E[q, k] = (ml - best_l) / best_l
+                else:
+                    E[q, k] = 0.0 if ml <= best_l else 1e6
+            else:
+                E[q, k] = np.nan
+
+            if cnt_sl[q, k] > 0.0:
+                cs = cnt_sl[q, k] if cnt_sl[q, k] > 1e-12 else 1e-12
+                ms = S_sl[q, k] / cs
+                if is_pos_sl:
+                    E_sl[q, k] = (ms - best_sl) / best_sl
+                else:
+                    E_sl[q, k] = 0.0 if ms <= best_sl else 1e6
+            else:
+                E_sl[q, k] = np.nan
+
+    # Pool lower quantiles (0..10), median (11), upper quantiles (12..22) — compute 3 groups once!
+    g_starts = np.array([0, 11, 12], dtype=np.int64)
+    g_ends = np.array([11, 12, nq], dtype=np.int64)
+    wq_f = np.empty(K, dtype=np.float64)
+    wq_s = np.empty(K, dtype=np.float64)
+    cp_arr = np.empty(K, dtype=np.float64)
+    row = np.empty(K, dtype=np.float64)
+
+    for gi in range(3):
+        gs = g_starts[gi]
+        ge = g_ends[gi]
+        if gs >= nq:
+            continue
+        if ge > nq:
+            ge = nq
+
+        all_pos = True
+        for q in range(gs, ge):
+            if not pos[q]:
+                all_pos = False
+                break
+
+        sf = 0.0
+        ss = 0.0
+        for k in range(K):
+            km = 0
+            esum = 0.0
+            csum = 0.0
+            kms = 0
+            essum = 0.0
+            cssum = 0.0
+            for q in range(gs, ge):
+                ev = E[q, k]
+                if np.isfinite(ev):
+                    km += 1
+                    esum += ev
+                    csum += cnt[q, k]
+                evs = E_sl[q, k]
+                if np.isfinite(evs):
+                    kms += 1
+                    essum += evs
+                    cssum += cnt_sl[q, k]
+
+            if km > 0:
+                ep = esum / km
+                cp = csum / km
+                cp_arr[k] = cp
+                arg = eta_v * cp * ep
+                if arg < 0.0:
+                    arg = 0.0
+                elif arg > 60.0:
+                    arg = 60.0
+                wf = math.exp(-arg)
+                wq_f[k] = wf
+                if np.isfinite(wf):
+                    sf += wf
+            else:
+                cp_arr[k] = 0.0
+                wq_f[k] = 0.0
+
+            if kms > 0:
+                eps = essum / kms
+                cps = cssum / kms
+                args = eta_v * cps * eps
+                if args < 0.0:
+                    args = 0.0
+                elif args > 60.0:
+                    args = 60.0
+                ws = math.exp(-args)
+                wq_s[k] = ws
+                if np.isfinite(ws):
+                    ss += ws
+            else:
+                wq_s[k] = 0.0
+
+        sw = 0.0
+        for k in range(K):
+            if sf > 0.0 and ss > 0.0 and dmix > 0.0 and all_pos:
+                val = (1.0 - dmix) * (wq_f[k] / sf) + dmix * (wq_s[k] / ss)
+            elif sf > 0.0:
+                val = wq_f[k] / sf
+            else:
+                val = prior[k] / prior_sum
+            if pn > 0.0 and sf > 0.0:
+                val = val * (prior[k] ** (pn / (pn + cp_arr[k])))
+            row[k] = val
+            if np.isfinite(val):
+                sw += val
+
+        if sw > 0.0:
+            for k in range(K):
+                rv = row[k]
+                row[k] = (rv / sw) if np.isfinite(rv) else 0.0
+        else:
+            for k in range(K):
+                row[k] = prior[k] / prior_sum
+
+        for q in range(gs, ge):
+            for k in range(K):
+                W[q, k] = row[k]
+
+    return W
+
+
+@_njit(cache=True, error_model="numpy")
+def _hedge_learn_batch_nb(S, cnt, S_sl, cnt_sl, Q_all, yw, qs, discount, discount_slow):
+    nq, K, B = Q_all.shape
+    for t in range(B):
+        yt = yw[t]
+        if not np.isfinite(yt):
+            continue
+        for q in range(nq):
+            tau = qs[q]
+            tau_m1 = tau - 1.0
+            for k in range(K):
+                S[q, k] *= discount
+                cnt[q, k] *= discount
+                S_sl[q, k] *= discount_slow
+                cnt_sl[q, k] *= discount_slow
+                d = yt - Q_all[q, k, t]
+                loss = tau * d if d >= 0.0 else tau_m1 * d
+                if np.isfinite(loss):
+                    S[q, k] += loss
+                    cnt[q, k] += 1.0
+                    S_sl[q, k] += loss
+                    cnt_sl[q, k] += 1.0
+
 
 def _conformal_quantiles(
     z: np.ndarray,
@@ -276,44 +543,30 @@ def _conformal_quantiles(
     n = z.size
     if n == 0:
         return np.zeros(len(q_lv), dtype=np.float64)
+    if rule == "split_exact_capped":
+        return _conformal_quantiles_split_exact_nb(z, q_lv)
     if rule == "interp":
         return np.quantile(z, q_lv)
-    if rule == "split_exact_capped":
-        zs = np.sort(z)
-        out = np.empty(len(q_lv), dtype=np.float64)
-        for i, tau in enumerate(q_lv):
-            t = float(tau)
-            if t > 0.5:
-                k = int(math.ceil((n + 1) * t - 1e-12)) - 1
-                out[i] = zs[min(n - 1, max(0, k))]
-            elif t < 0.5:
-                k = int(math.floor((n + 1) * t + 1e-12)) - 1
-                out[i] = zs[min(n - 1, max(0, k))]
-            else:
-                out[i] = float(np.median(zs))
-        return out
     if rule == "split_sym":
-        med = float(np.median(z))
-        az = np.sort(np.abs(z - med))
-        out = np.empty(len(q_lv), dtype=np.float64)
-        for i, tau in enumerate(q_lv):
-            t = float(tau)
-            if abs(t - 0.5) < 1e-9:
-                out[i] = med
-            else:
-                cov_lv = abs(2.0 * t - 1.0)
-                k = int(math.ceil((n + 1) * cov_lv - 1e-12)) - 1
-                rad = az[min(n - 1, max(0, k))]
-                out[i] = med + rad if t > 0.5 else med - rad
-        return out
+        return _conformal_quantiles_split_sym_nb(z, q_lv)
     if rule == "recency_geb":
         q_unw = np.quantile(z, q_lv)
         if n < 20:
             return q_unw
-        w_rec = rho ** np.arange(n - 1, -1, -1, dtype=np.float64)
+        w_key = (n, rho)
+        w_rec = _RECENCY_W_CACHE.get(w_key)
+        if w_rec is None:
+            w_rec = rho ** np.arange(n - 1, -1, -1, dtype=np.float64)
+            if len(_RECENCY_W_CACHE) < 1024:
+                _RECENCY_W_CACHE[w_key] = w_rec
         q_rec = _weighted_quantiles_nb(z.astype(np.float64, copy=False), w_rec, q_lv.astype(np.float64, copy=False))
-        tail_fac = 0.25 / np.maximum(q_lv * (1.0 - q_lv), 0.005)
-        w_unw = np.clip((tail_blend * (tail_fac - 1.0)) / (10.0 + tail_blend * (tail_fac - 1.0)), 0.0, 0.95)
+        u_key = (q_lv.tobytes(), tail_blend)
+        w_unw = _RECENCY_UNW_CACHE.get(u_key)
+        if w_unw is None:
+            tail_fac = 0.25 / np.maximum(q_lv * (1.0 - q_lv), 0.005)
+            w_unw = np.clip((tail_blend * (tail_fac - 1.0)) / (10.0 + tail_blend * (tail_fac - 1.0)), 0.0, 0.95)
+            if len(_RECENCY_UNW_CACHE) < 256:
+                _RECENCY_UNW_CACHE[u_key] = w_unw
         return w_unw * q_unw + (1.0 - w_unw) * q_rec
     return np.quantile(z, q_lv)
 
@@ -1176,14 +1429,23 @@ class _StreamExpert:
         self.z_win = int(z_win)
         self.cfg = cfg
         self.cv_wis: float = np.nan
-        self._hist: list[float] = []
+        self._hist_buf: np.ndarray = np.empty(self.max_hist + 128, dtype=np.float64)
+        self._hist_len: int = 0
         self._params: Any = None
         self._active: bool = False
 
+    @property
+    def _hist(self) -> np.ndarray:
+        return self._hist_buf[: self._hist_len]
+
     def fit(self, h: np.ndarray) -> bool:
-        self._hist = [float(v) for v in h[-self.max_hist:]]
-        hc = np.asarray(self._hist, dtype=np.float64)
-        n_p = len(hc)
+        h_tail = np.asarray(h[-self.max_hist :], dtype=np.float64)
+        n_p = len(h_tail)
+        if n_p > len(self._hist_buf):
+            self._hist_buf = np.empty(n_p + 128, dtype=np.float64)
+        self._hist_buf[:n_p] = h_tail
+        self._hist_len = n_p
+        hc = self._hist_buf[:n_p]
         if n_p < 6:
             return False
 
@@ -1316,6 +1578,35 @@ class _StreamExpert:
                 return False
             self._params = (m, bth, ba, bar)
 
+        elif self.kind == "ces_1step":
+            m = int(self.cfg["m"])
+            sea_code = int(self.cfg["sea_code"])
+            variant = int(self.cfg["variant"])
+            huber_k = float(self.cfg.get("huber_k", 5.0))
+            use_ar = bool(self.cfg.get("use_ar", True))
+            tf = str(self.cfg.get("transform", "none"))
+            if sea_code > 0 and (m <= 1 or n_p < (3 * m if sea_code == 3 else 2 * m) + 4):
+                return False
+            yw, bounds, ok_tf = self._transform_fit(hc, tf)
+            if not ok_tf:
+                return False
+            ba0, ba1, bb0, bb1, bar, _, ok = _fit_ces_1step_nb(
+                yw, m if sea_code > 0 else 1, sea_code, variant, huber_k, use_ar
+            )
+            if not ok:
+                return False
+            self._params = (m if sea_code > 0 else 1, sea_code, variant, ba0, ba1, bb0, bb1, huber_k, bar, tf, bounds)
+
+        elif self.kind == "ces_phase":
+            m = int(self.cfg["m"])
+            sea_code = int(self.cfg.get("sea_code", 2))
+            if m <= 1 or n_p < 2 * m + 4:
+                return False
+            ba0, ba1, bb0, bb1, bar, _, ok = _fit_ces_1step_nb(hc, m, sea_code, 0, 5.0, True)
+            if not ok:
+                return False
+            self._params = (m, sea_code, ba0, ba1, bb0, bb1, bar)
+
         elif self.kind == "tsb":
             if float(np.min(hc)) < 0.0:
                 return False
@@ -1376,16 +1667,26 @@ class _StreamExpert:
         rev_in_batch: list[float],
         B: int,
         alphas: np.ndarray,
+        q_lv: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         A = len(alphas)
         n_p = len(y_pre)
-        q_lv = np.concatenate([alphas / 2.0, 1.0 - alphas / 2.0, np.array([0.5], dtype=np.float64)])
+        if q_lv is None:
+            q_lv = np.empty(2 * A + 1, dtype=np.float64)
+            half_a = 0.5 * alphas
+            q_lv[:A] = half_a
+            q_lv[A : 2 * A] = 1.0 - half_a
+            q_lv[2 * A] = 0.5
         y_pad = np.empty(B, dtype=np.float64)
-        for j in range(B):
-            if j < len(rev_in_batch):
-                y_pad[j] = rev_in_batch[j]
-            else:
-                y_pad[j] = y_pad[j - 1] if j > 0 else float(y_pre[-1])
+        n_rev = len(rev_in_batch)
+        if B == 1 and n_rev == 0:
+            y_pad[0] = y_pre[-1]
+        else:
+            for j in range(B):
+                if j < n_rev:
+                    y_pad[j] = rev_in_batch[j]
+                else:
+                    y_pad[j] = y_pad[j - 1] if j > 0 else float(y_pre[-1])
 
         lam_v = 0.15 if n_p < 200 else 0.10
 
@@ -1581,21 +1882,49 @@ class _StreamExpert:
                 mu_b + sc_b * float(qv[2 * A]),
             )
 
+        if self.kind == "ces_1step":
+            m, sea_code, variant, ba0, ba1, bb0, bb1, huber_k, bar, tf, bounds = self._params
+            full = np.concatenate([self._apply_tf(y_pre, tf), self._apply_tf(y_pad, tf)])
+            yhat, eraw, _, _ = _ces_1step_nb(full, m, sea_code, variant, ba0, ba1, bb0, bb1, huber_k, bar, n_p)
+            flr = max(1e-12, 1e-10 * float(np.mean(np.abs(full[:n_p]))))
+            z_all, s_all = _vol_standardize(eraw, lam_v, 4.0, 20.0, flr, n_p)
+            st_i = min(n_p - 4, max(2 * m if (sea_code > 0 and m > 1) else 8, 8)) if n_p > 12 else 0
+            qv = _conformal_quantiles(z_all[st_i:n_p][-400:], q_lv, self.q_rule)
+            mu_b = yhat[n_p : n_p + B]
+            sc_b = s_all[n_p : n_p + B]
+            pt = mu_b + sc_b * float(qv[2 * A])
+            lo = mu_b[None, :] + qv[:A, None] * sc_b[None, :]
+            hi = mu_b[None, :] + qv[A : 2 * A, None] * sc_b[None, :]
+            return self._invert_tf(lo, hi, pt, tf, bounds)
+
+        if self.kind == "ces_phase":
+            m, sea_code, ba0, ba1, bb0, bb1, bar = self._params
+            full = np.concatenate([y_pre, y_pad])
+            yhat, eraw, _, _ = _ces_1step_nb(full, m, sea_code, 0, ba0, ba1, bb0, bb1, 5.0, bar, n_p)
+            flr = max(1e-12, 1e-10 * float(np.mean(np.abs(y_pre))))
+            g_sc = max(float(np.mean(np.abs(eraw[m:n_p]))), flr) if n_p > m else flr
+            ph_sc = np.full(m, g_sc)
+            for ph in range(m):
+                vals = np.abs(eraw[m + ph : n_p : m])
+                if len(vals) >= 2:
+                    ph_sc[ph] = max(0.7 * float(np.mean(vals[: min(6, len(vals))])) + 0.3 * g_sc, flr)
+            z_all, s_all = _phase_vol_loop_nb(eraw, m, flr, ph_sc)
+            qv = _conformal_quantiles(z_all[m:n_p][-400:], q_lv, self.q_rule)
+            mu_b = yhat[n_p : n_p + B]
+            sc_b = s_all[n_p : n_p + B]
+            return (
+                mu_b[None, :] + qv[:A, None] * sc_b[None, :],
+                mu_b[None, :] + qv[A : 2 * A, None] * sc_b[None, :],
+                mu_b + sc_b * float(qv[2 * A]),
+            )
+
         # tsb
         (zf,) = self._params
         full = np.concatenate([y_pre, y_pad])
         p_d = max(0.01, 1.0 - zf)
         pos_h = y_pre[y_pre > 1e-12]
         z_d = float(np.mean(pos_h)) if len(pos_h) else 0.0
-        yhat = np.empty(len(full), dtype=np.float64)
-        for t in range(len(full)):
-            yhat[t] = p_d * z_d
-            yt = float(full[t]) if np.isfinite(full[t]) else 0.0
-            if yt > 1e-12:
-                p_d = 0.15 + 0.85 * p_d
-                z_d = 0.15 * yt + 0.85 * z_d
-            else:
-                p_d *= 0.85
+        yhat = _tsb_1step_nb(full, p_d, z_d)
         eraw = full - yhat
         qv_e = _conformal_quantiles(eraw[:n_p][-400:], q_lv, self.q_rule)
         qv_y = _conformal_quantiles(y_pre[-400:], q_lv, self.q_rule)
@@ -1618,18 +1947,46 @@ class _StreamExpert:
         except Exception:
             self.cv_wis = np.nan
 
-    def predict_batch(self, rev_in_batch: list[float], B: int, alphas: np.ndarray):
-        lo, hi, pt = self._run_on(np.asarray(self._hist, dtype=np.float64), rev_in_batch, B, alphas)
+    def predict_batch(
+        self,
+        rev_in_batch: list[float],
+        B: int,
+        alphas: np.ndarray,
+        q_lv: np.ndarray | None = None,
+    ):
+        lo, hi, pt = self._run_on(self._hist_buf[: self._hist_len], rev_in_batch, B, alphas, q_lv=q_lv)
         lo = np.sort(lo, axis=0)
         hi = np.sort(hi, axis=0)[::-1]
         return lo, hi, pt
 
     def update_batch(self, y_new: np.ndarray) -> None:
-        for v in y_new:
+        arr = np.asarray(y_new, dtype=np.float64)
+        n_add = arr.size
+        if n_add == 0:
+            return
+        if n_add == 1:
+            v = float(arr.flat[0])
             if np.isfinite(v):
-                self._hist.append(float(v))
-        if len(self._hist) > self.max_hist + 100:
-            self._hist = self._hist[-self.max_hist:]
+                if self._hist_len >= len(self._hist_buf):
+                    new_buf = np.empty(self._hist_len + 128, dtype=np.float64)
+                    new_buf[: self._hist_len] = self._hist_buf[: self._hist_len]
+                    self._hist_buf = new_buf
+                self._hist_buf[self._hist_len] = v
+                self._hist_len += 1
+        else:
+            fin = arr[np.isfinite(arr)]
+            m = fin.size
+            if m > 0:
+                need = self._hist_len + m
+                if need > len(self._hist_buf):
+                    new_buf = np.empty(max(need + 128, self.max_hist + 128), dtype=np.float64)
+                    new_buf[: self._hist_len] = self._hist_buf[: self._hist_len]
+                    self._hist_buf = new_buf
+                self._hist_buf[self._hist_len : need] = fin
+                self._hist_len = need
+        if self._hist_len > self.max_hist + 100:
+            self._hist_buf[: self.max_hist] = self._hist_buf[self._hist_len - self.max_hist : self._hist_len]
+            self._hist_len = self.max_hist
 
 
 class _OnlineConformalHedge:
@@ -1681,6 +2038,7 @@ class _OnlineConformalHedge:
         self._last_cache: tuple[Any, np.ndarray, np.ndarray] | None = None
         self._pid_state: dict[float, tuple[float, float, float, float]] = {}
         self._last_pid_raw: tuple[Any, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool] | None = None
+        self._alpha_meta_cache: dict[tuple[float, ...], tuple[Any, ...]] = {}
 
     def fit_experts(self, y_raw: np.ndarray, experts: list[_StreamExpert]) -> "_OnlineConformalHedge":
         y = np.asarray(y_raw, dtype=np.float64).ravel()
@@ -1738,6 +2096,7 @@ class _OnlineConformalHedge:
         self._last_cache = None
         self._pid_state = {}
         self._last_pid_raw = None
+        self._alpha_meta_cache = {}
         return self
 
     def _apply_split_pid_batch(
@@ -1808,85 +2167,31 @@ class _OnlineConformalHedge:
         return out_lo, out_hi
 
     def _weights(self) -> np.ndarray:
-        nq, K = self._S.shape
-        if K == 1:
-            return np.ones((nq, 1), dtype=np.float64)
-        has = self._cnt > 0.0
-        has_sl = self._cnt_sl > 0.0
-        eta_v = self.eta
-        dmix = self.discount_mix
-        pn = self.prior_n
-        # Pool lower quantiles (0..10), median (11), upper quantiles (12..22)
-        groups = [np.arange(0, 11)] * 11 + [np.array([11])] + [np.arange(12, 23)] * 11
+        return _hedge_weights_nb(
+            self._S,
+            self._cnt,
+            self._S_sl,
+            self._cnt_sl,
+            self._prior,
+            self.eta,
+            self.discount_mix,
+            self.prior_n,
+        )
 
-        with np.errstate(all="ignore"):
-            mean_l = np.where(has, self._S / np.maximum(self._cnt, 1e-12), np.inf)
-            best_l = mean_l.min(axis=1, keepdims=True)
-            pos = np.isfinite(best_l) & (best_l > 0.0)
-            E = np.where(
-                has & pos,
-                (mean_l - best_l) / np.where(pos, best_l, 1.0),
-                np.where(has, np.where(mean_l <= best_l, 0.0, 1e6), np.nan),
-            )
-            mean_sl = np.where(has_sl, self._S_sl / np.maximum(self._cnt_sl, 1e-12), np.inf)
-            best_sl = mean_sl.min(axis=1, keepdims=True)
-            pos_sl = np.isfinite(best_sl) & (best_sl > 0.0)
-            E_sl = np.where(
-                has_sl & pos_sl,
-                (mean_sl - best_sl) / np.where(pos_sl, best_sl, 1.0),
-                np.where(has_sl, np.where(mean_sl <= best_sl, 0.0, 1e6), np.nan),
-            )
-            W = np.empty((nq, K), dtype=np.float64)
-            for q in range(nq):
-                g = groups[q]
-                e = E[g]
-                c = self._cnt[g]
-                mf = np.isfinite(e)
-                km = mf.sum(axis=0)
-                ep = np.where(km > 0, np.where(mf, e, 0.0).sum(axis=0) / np.maximum(km, 1.0), np.inf)
-                cp = np.where(km > 0, np.where(mf, c, 0.0).sum(axis=0) / np.maximum(km, 1.0), 0.0)
-                wq_f = np.exp(-np.clip(eta_v * cp * ep, 0.0, 60.0))
-                wq_f = np.where(km > 0, wq_f, 0.0)
-
-                e_s = E_sl[g]
-                c_s = self._cnt_sl[g]
-                ms = np.isfinite(e_s)
-                kms = ms.sum(axis=0)
-                ep_s = np.where(kms > 0, np.where(ms, e_s, 0.0).sum(axis=0) / np.maximum(kms, 1.0), np.inf)
-                cp_s = np.where(kms > 0, np.where(ms, c_s, 0.0).sum(axis=0) / np.maximum(kms, 1.0), 0.0)
-                wq_s = np.exp(-np.clip(eta_v * cp_s * ep_s, 0.0, 60.0))
-                wq_s = np.where(kms > 0, wq_s, 0.0)
-
-                sf = float(np.sum(np.where(np.isfinite(wq_f), wq_f, 0.0)))
-                ss = float(np.sum(np.where(np.isfinite(wq_s), wq_s, 0.0)))
-                if sf > 0.0 and ss > 0.0 and dmix > 0.0 and bool(np.all(pos[g])):
-                    W[q] = (1.0 - dmix) * (wq_f / sf) + dmix * (wq_s / ss)
-                elif sf > 0.0:
-                    W[q] = wq_f / sf
-                else:
-                    W[q] = self._prior / max(float(self._prior.sum()), 1e-12)
-                if pn > 0.0 and sf > 0.0:
-                    W[q] = W[q] * (self._prior ** (pn / (pn + cp)))
-                sw = float(np.sum(np.where(np.isfinite(W[q]), W[q], 0.0)))
-                if sw > 0.0:
-                    W[q] = np.where(np.isfinite(W[q]), W[q], 0.0) / sw
-                else:
-                    W[q] = self._prior / max(float(self._prior.sum()), 1e-12)
-        return W
-
-    def _collect_Q(self, rev_in_batch: list[float], B: int, alphas: np.ndarray):
+    def _get_alpha_meta(self, alphas_key: tuple[float, ...]):
+        meta = self._alpha_meta_cache.get(alphas_key)
+        if meta is not None:
+            return meta
+        al_arr = np.asarray(alphas_key, dtype=np.float64)
+        A = len(al_arr)
         q_set = {0.5}
-        for a in alphas:
-            q_set.add(round(0.5 * float(a), 10))
-            q_set.add(round(1.0 - 0.5 * float(a), 10))
+        for a in alphas_key:
+            q_set.add(round(0.5 * a, 10))
+            q_set.add(round(1.0 - 0.5 * a, 10))
         qs = np.array(sorted(q_set), dtype=np.float64)
-        nq = len(qs)
-        K = len(self._experts)
-        Q_all = np.empty((nq, K, B), dtype=np.float64)
-        al_arr = np.asarray(alphas, dtype=np.float64)
         pairs = []
-        lo_pos = {}
-        hi_pos = {}
+        lo_pos = np.empty(A, dtype=np.int64)
+        hi_pos = np.empty(A, dtype=np.int64)
         for j, a in enumerate(al_arr):
             li = int(np.argmin(np.abs(qs - 0.5 * a)))
             ui = int(np.argmin(np.abs(qs - (1.0 - 0.5 * a))))
@@ -1894,14 +2199,34 @@ class _OnlineConformalHedge:
             lo_pos[j] = li
             hi_pos[j] = ui
         med_i = int(np.argmin(np.abs(qs - 0.5)))
+        q_lv = np.empty(2 * A + 1, dtype=np.float64)
+        q_lv[:A] = 0.5 * al_arr
+        q_lv[A : 2 * A] = 1.0 - 0.5 * al_arr
+        q_lv[2 * A] = 0.5
+        q_idx = np.array([int(np.argmin(np.abs(self._q_grid - q))) for q in qs], dtype=np.int64)
+        is_std_grid = bool(len(qs) == len(self._q_grid) and float(np.max(np.abs(qs - self._q_grid))) < 1e-9)
+        is_exact_grid_idx = bool(is_std_grid and np.array_equal(q_idx, np.arange(len(self._q_grid), dtype=np.int64)))
+        order_a = np.argsort(al_arr)
+        is_sorted_a = bool(np.all(order_a == np.arange(A)))
+        meta = (al_arr, qs, pairs, lo_pos, hi_pos, med_i, q_idx, q_lv, is_sorted_a, is_std_grid, is_exact_grid_idx)
+        self._alpha_meta_cache[alphas_key] = meta
+        return meta
+
+    def _collect_Q(self, rev_in_batch: list[float], B: int, alphas: np.ndarray, meta=None):
+        if meta is None:
+            alphas_key = tuple(float(a) for a in alphas)
+            meta = self._get_alpha_meta(alphas_key)
+        al_arr, qs, pairs, lo_pos, hi_pos, med_i, _, q_lv, _, _, _ = meta
+        nq = len(qs)
+        K = len(self._experts)
+        Q_all = np.empty((nq, K, B), dtype=np.float64)
 
         for k, ex in enumerate(self._experts):
             try:
-                lo_k, hi_k, pt_k = ex.predict_batch(rev_in_batch, B, al_arr)
+                lo_k, hi_k, pt_k = ex.predict_batch(rev_in_batch, B, al_arr, q_lv=q_lv)
                 Q_all[med_i, k, :] = pt_k
-                for j in range(len(al_arr)):
-                    Q_all[lo_pos[j], k, :] = lo_k[j]
-                    Q_all[hi_pos[j], k, :] = hi_k[j]
+                Q_all[lo_pos, k, :] = lo_k
+                Q_all[hi_pos, k, :] = hi_k
             except Exception:
                 Q_all[:, k, :] = self._hist_tail
         return qs, Q_all, pairs, med_i
@@ -1918,11 +2243,13 @@ class _OnlineConformalHedge:
                 self._last_cache = None
                 return np.full((B, A), cv), np.full((B, A), cv), np.full(B, cv)
 
-        al_arr = np.asarray(alphas, dtype=np.float64)
-        qs, Q_all, pairs, med_i = self._collect_Q(rev, B, al_arr)
+        alphas_key = alphas if isinstance(alphas, tuple) else tuple(float(a) for a in alphas)
+        meta = self._get_alpha_meta(alphas_key)
+        al_arr, qs, pairs, lo_pos, hi_pos, med_i, q_idx, _, is_sorted_a, is_std_grid, is_exact_grid_idx = meta
+        qs, Q_all, pairs, med_i = self._collect_Q(rev, B, al_arr, meta=meta)
 
         # Cache Q_all for instant reuse by learn_batch when standard 11-alpha grid was evaluated!
-        if len(qs) == len(self._q_grid) and float(np.max(np.abs(qs - self._q_grid))) < 1e-9:
+        if is_std_grid:
             self._last_cache = ((B, tuple(rev)), qs, Q_all.copy())
         else:
             self._last_cache = None
@@ -1931,10 +2258,12 @@ class _OnlineConformalHedge:
             Q_all = _winsorize_2d_nb(Q_all, self.winsor_k)
 
         W_full = self._weights()
-        q_idx = np.array([int(np.argmin(np.abs(self._q_grid - q))) for q in qs], dtype=np.int64)
-        W_use = W_full[q_idx]
+        W_use = W_full if is_exact_grid_idx else W_full[q_idx]
 
-        Q_mean = np.einsum("qk,qkb->qb", W_use, Q_all)
+        if B == 1:
+            Q_mean = (W_use * Q_all[:, :, 0]).sum(axis=1)[:, None]
+        else:
+            Q_mean = np.einsum("qk,qkb->qb", W_use, Q_all)
         if self.wmed_blend > 0.0 and len(self._experts) >= 3:
             Q_med = np.empty_like(Q_mean)
             for b in range(B):
@@ -1950,13 +2279,9 @@ class _OnlineConformalHedge:
             Q_comb = np.maximum(Q_comb, 0.0)
 
         pt = Q_comb[med_i].copy()
-        lo = np.empty((B, A), dtype=np.float64)
-        hi = np.empty((B, A), dtype=np.float64)
-        for j, (li, ui) in enumerate(pairs):
-            lo[:, j] = np.minimum(Q_comb[li], pt)
-            hi[:, j] = np.maximum(Q_comb[ui], pt)
-        order_a = np.argsort(al_arr)
-        if np.all(order_a == np.arange(A)):
+        lo = np.minimum(Q_comb[lo_pos].T, pt[:, None])
+        hi = np.maximum(Q_comb[hi_pos].T, pt[:, None])
+        if is_sorted_a:
             lo = np.maximum.accumulate(lo, axis=1)
             hi = np.minimum.accumulate(hi, axis=1)
             lo = np.minimum(lo, pt[:, None])
@@ -2035,22 +2360,17 @@ class _OnlineConformalHedge:
             qs, Q_all, _, _ = self._collect_Q(rev, B, self._HEDGE_ALPHAS)
         self._last_cache = None
 
-        for t in range(B):
-            yt = float(yw[t])
-            if not np.isfinite(yt):
-                continue
-            self._S *= self.discount
-            self._cnt *= self.discount
-            self._S_sl *= self.discount_slow
-            self._cnt_sl *= self.discount_slow
-            for qi in range(len(qs)):
-                losses = _pinball(Q_all[qi, :, t], yt, qs[qi])
-                fin = np.isfinite(losses)
-                if np.any(fin):
-                    self._S[qi] += np.where(fin, losses, 0.0)
-                    self._cnt[qi] += np.where(fin, 1.0, 0.0)
-                    self._S_sl[qi] += np.where(fin, losses, 0.0)
-                    self._cnt_sl[qi] += np.where(fin, 1.0, 0.0)
+        _hedge_learn_batch_nb(
+            self._S,
+            self._cnt,
+            self._S_sl,
+            self._cnt_sl,
+            Q_all,
+            yw,
+            qs,
+            self.discount,
+            self.discount_slow,
+        )
 
         for ex in self._experts:
             ex.update_batch(yw)
@@ -2149,7 +2469,6 @@ def build_arima_streaming_engine(
 
     eng = _OnlineConformalHedge(discount=discount, eta=eta, q_rule=q_rule, regime_adapt=regime_adapt)
     return eng.fit_experts(arr, experts)
-
 
 
 def build_mfles_streaming_engine(
@@ -2402,6 +2721,365 @@ def build_autoforecast_streaming_engine(
         experts.extend([
             _StreamExpert("sarima", q_rule=q_rule, max_hist=mh, m=m_use if m_use > 1 else 1, d=1, D=1 if m_use > 1 else 0, allow_ar=True, drift_alpha=0.0, huber_k=5.0, transform="log"),
             _StreamExpert("mfles_es", q_rule=q_rule, max_hist=mh, periods=per_arr, K_arr=k_lo, use_trend=True, use_ar=True, huber_k=5.0, transform="log"),
+        ])
+
+    if float(np.min(arr)) >= 0.0 and float(np.mean(arr <= 1e-12)) >= 0.08:
+        experts.append(_StreamExpert("tsb", q_rule=q_rule, max_hist=mh))
+
+    eng = _OnlineConformalHedge(discount=discount, eta=eta, q_rule=q_rule)
+    return eng.fit_experts(arr, experts)
+
+
+@_njit(cache=True, error_model="numpy")
+def _ces_eig2_nb(a11: float, a12: float, a21: float, a22: float) -> float:
+    tr = a11 + a22
+    det = a11 * a22 - a12 * a21
+    disc = tr * tr - 4.0 * det
+    if disc >= 0.0:
+        s = math.sqrt(disc)
+        l1 = abs(0.5 * (tr + s))
+        l2 = abs(0.5 * (tr - s))
+        return l1 if l1 > l2 else l2
+    return math.sqrt(det) if det > 0.0 else 0.0
+
+
+@_njit(cache=True, error_model="numpy")
+def _ces_stable_nb(a0: float, a1: float, variant: int) -> bool:
+    if variant == 0:
+        if _ces_eig2_nb(1.0, a1, 0.0, 1.0 - a0) > 1.01:
+            return False
+        d11, d12, d21, d22 = 1.0 - a0 + a1, a1, -(a0 + a1), 1.0 - a0
+    else:
+        if _ces_eig2_nb(1.0, -(1.0 - a1), 1.0, 1.0 - a0) > 1.01:
+            return False
+        d11, d12, d21, d22 = 1.0 - a0 + a1, -(1.0 - a1), 1.0 - (a0 + a1), 1.0 - a0
+    return _ces_eig2_nb(d11, d12, d21, d22) < 0.992
+
+
+@_njit(cache=True, error_model="numpy")
+def _ces_1step_nb(
+    y: np.ndarray,
+    m: int,
+    sea_code: int,
+    variant: int,
+    a0: float,
+    a1: float,
+    b0: float,
+    b1: float,
+    huber_k: float,
+    ar_phi: float,
+    n_fit: int,
+):
+    """Strictly causal 1-step Complex Exponential Smoothing filter (N/S/P/F) with optional AR(1) residual."""
+    n = len(y)
+    yhat = np.empty(n, dtype=np.float64)
+    eraw = np.empty(n, dtype=np.float64)
+    if n == 0 or not _ces_stable_nb(a0, a1, variant):
+        return yhat, eraw, 1e30, False
+    if sea_code == 3 and not _ces_stable_nb(b0, b1, 0):
+        return yhat, eraw, 1e30, False
+
+    m_eff = m if (sea_code > 0 and m > 1 and n >= 2 * m) else 1
+    if sea_code > 0 and m_eff == 1:
+        sea_code = 0
+
+    k0 = min(n, max(6, m_eff))
+    mu0 = 0.0
+    for i in range(k0):
+        mu0 += y[i]
+    mu0 /= max(k0, 1)
+
+    l_buf = np.zeros(m_eff, dtype=np.float64)
+    c_buf = np.zeros(m_eff, dtype=np.float64)
+    s0_buf = np.zeros(m_eff, dtype=np.float64)
+    s1_buf = np.zeros(m_eff, dtype=np.float64)
+
+    l = mu0
+    c = 0.0
+    if sea_code == 0:
+        if variant == 0:
+            slope = (y[k0 - 1] - y[0]) / max(float(k0 - 1), 1.0)
+            c = slope / a1 if abs(a1) > 0.05 else 0.0
+        else:
+            c = mu0 / max(a0, 0.25)
+    elif sea_code == 1:
+        k_cyc = 2 if n >= 2 * m_eff else 1
+        for j in range(m_eff):
+            acc = 0.0
+            for cy in range(k_cyc):
+                acc += y[cy * m_eff + j]
+            lj = acc / k_cyc
+            l_buf[j] = lj
+            if variant == 0:
+                c_buf[j] = ((y[m_eff + j] - y[j]) / a1) if (k_cyc >= 2 and abs(a1) > 0.05) else 0.0
+            else:
+                c_buf[j] = lj / max(a0, 0.25)
+    else:
+        mu2 = 0.0
+        for i in range(2 * m_eff):
+            mu2 += y[i]
+        mu2 /= 2.0 * m_eff
+        l = mu2
+        if variant == 0:
+            s_c1 = 0.0
+            s_c2 = 0.0
+            for j in range(m_eff):
+                s_c1 += y[j]
+                s_c2 += y[m_eff + j]
+            slope = (s_c2 - s_c1) / float(m_eff * m_eff)
+            c = slope / a1 if abs(a1) > 0.05 else 0.0
+        else:
+            c = mu2 / max(a0, 0.25)
+        sm = 0.0
+        for j in range(m_eff):
+            v = 0.5 * (y[j] + y[m_eff + j]) - mu2
+            s0_buf[j] = v
+            sm += v
+        sm /= m_eff
+        for j in range(m_eff):
+            s0_buf[j] -= sm
+
+    d0 = 0.0
+    cd = min(n_fit, 30)
+    for i in range(1, cd):
+        d0 += abs(y[i] - y[i - 1])
+    sc_e = max(d0 / max(cd - 1, 1), 1e-6)
+    y_max = 1.0
+    for i in range(n_fit):
+        av = abs(y[i])
+        if av > y_max:
+            y_max = av
+    hard_cap = 1e6 * y_max + 1e6
+
+    t_warm = max(2 * m_eff if sea_code > 0 else 6, 8)
+    if t_warm >= n_fit - 2:
+        t_warm = max(2, n_fit // 3)
+    tail_span = n_fit // 2 if (n_fit // 2) < 180 else 180
+    t_eval = n_fit - tail_span
+    if t_eval < t_warm:
+        t_eval = t_warm
+
+    loss = 0.0
+    n_loss = 0
+    e_prev = 0.0
+    for t in range(n):
+        idx_t = t % m_eff
+        if sea_code == 0:
+            base = l
+        elif sea_code == 1:
+            base = l_buf[idx_t]
+        else:
+            base = l + s0_buf[idx_t]
+
+        mu = base + ar_phi * e_prev
+        if not np.isfinite(mu) or abs(mu) > hard_cap:
+            return yhat, eraw, 1e30, False
+
+        yhat[t] = mu
+        e = y[t] - mu
+        eraw[t] = e
+        if t < n_fit and t >= t_eval:
+            loss += e * e
+            n_loss += 1
+
+        e_base = y[t] - base
+        if huber_k > 0.0:
+            cap = huber_k * sc_e
+            e_st = cap if e_base > cap else (-cap if e_base < -cap else e_base)
+            e_prev = cap if e_base > cap else (-cap if e_base < -cap else e_base)
+        else:
+            cap = 6.0 * sc_e
+            e_st = cap if e_base > cap else (-cap if e_base < -cap else e_base)
+            e_prev = e_st
+        sc_e = max(0.10 * min(abs(e_base), 4.0 * sc_e) + 0.90 * sc_e, 1e-8)
+
+        if sea_code == 0:
+            if variant == 0:
+                l, c = l + a1 * c + (a0 - a1) * e_st, (1.0 - a0) * c + (a0 + a1) * e_st
+            else:
+                l, c = l - (1.0 - a1) * c + (a0 - a1) * e_st, l + (1.0 - a0) * c + (a0 + a1) * e_st
+        elif sea_code == 1:
+            lt, ct = l_buf[idx_t], c_buf[idx_t]
+            if variant == 0:
+                l_buf[idx_t] = lt + a1 * ct + (a0 - a1) * e_st
+                c_buf[idx_t] = (1.0 - a0) * ct + (a0 + a1) * e_st
+            else:
+                l_buf[idx_t] = lt - (1.0 - a1) * ct + (a0 - a1) * e_st
+                c_buf[idx_t] = lt + (1.0 - a0) * ct + (a0 + a1) * e_st
+        elif sea_code == 2:
+            if variant == 0:
+                l, c = l + a1 * c + (a0 - a1) * e_st, (1.0 - a0) * c + (a0 + a1) * e_st
+            else:
+                l, c = l - (1.0 - a1) * c + (a0 - a1) * e_st, l + (1.0 - a0) * c + (a0 + a1) * e_st
+            s0_buf[idx_t] = s0_buf[idx_t] + b0 * e_st
+            if idx_t == m_eff - 1:
+                sm = 0.0
+                for j in range(m_eff):
+                    sm += s0_buf[j]
+                sm /= m_eff
+                for j in range(m_eff):
+                    s0_buf[j] -= sm
+                l += sm
+        else:
+            if variant == 0:
+                l, c = l + a1 * c + (a0 - a1) * e_st, (1.0 - a0) * c + (a0 + a1) * e_st
+            else:
+                l, c = l - (1.0 - a1) * c + (a0 - a1) * e_st, l + (1.0 - a0) * c + (a0 + a1) * e_st
+            st0, st1 = s0_buf[idx_t], s1_buf[idx_t]
+            s0_buf[idx_t] = st0 + b1 * st1 + (b0 - b1) * e_st
+            s1_buf[idx_t] = (1.0 - b0) * st1 + (b0 + b1) * e_st
+            if idx_t == m_eff - 1:
+                sm = 0.0
+                for j in range(m_eff):
+                    sm += s0_buf[j]
+                sm /= m_eff
+                for j in range(m_eff):
+                    s0_buf[j] -= sm
+                l += sm
+
+    if n_loss < 2 or not np.isfinite(loss):
+        return yhat, eraw, 1e30, False
+    return yhat, eraw, loss / float(n_loss), True
+
+
+@_njit(cache=True, error_model="numpy")
+def _fit_ces_1step_nb(y: np.ndarray, m: int, sea_code: int, variant: int, huber_k: float, use_ar: bool):
+    """Fast 2-stage recent-tail MSE parameter fit for 1-step streaming CES."""
+    n = len(y)
+    if variant == 0:
+        a0_grid = np.array([0.08, 0.25, 0.55, 0.90, 1.30], dtype=np.float64)
+        a1_grid = np.array([-0.04, 0.0, 0.04, 0.14], dtype=np.float64)
+    else:
+        a0_grid = np.array([0.95, 1.30, 1.65], dtype=np.float64)
+        a1_grid = np.array([0.92, 1.00, 1.06], dtype=np.float64)
+
+    if sea_code == 2:
+        b0_grid = np.array([0.05, 0.18, 0.38], dtype=np.float64)
+        b1_grid = np.array([0.0], dtype=np.float64)
+    elif sea_code == 3:
+        b0_grid = np.array([0.08, 0.26], dtype=np.float64)
+        b1_grid = np.array([-0.03, 0.0, 0.06], dtype=np.float64)
+    else:
+        b0_grid = np.array([0.0], dtype=np.float64)
+        b1_grid = np.array([0.0], dtype=np.float64)
+
+    best_mse = 1e30
+    ba0 = 0.30 if variant == 0 else 1.30
+    ba1 = 0.0 if variant == 0 else 1.00
+    bb0 = 0.10 if sea_code >= 2 else 0.0
+    bb1 = 0.0
+    found = False
+    for i0 in range(len(a0_grid)):
+        a0 = a0_grid[i0]
+        for i1 in range(len(a1_grid)):
+            a1 = a1_grid[i1]
+            if not _ces_stable_nb(a0, a1, variant):
+                continue
+            for j0 in range(len(b0_grid)):
+                b0 = b0_grid[j0]
+                for j1 in range(len(b1_grid)):
+                    b1 = b1_grid[j1]
+                    _, _, mse, ok = _ces_1step_nb(y, m, sea_code, variant, a0, a1, b0, b1, huber_k, 0.0, n)
+                    if ok and mse < best_mse:
+                        best_mse = mse
+                        ba0, ba1, bb0, bb1 = a0, a1, b0, b1
+                        found = True
+    if not found:
+        return ba0, ba1, bb0, bb1, 0.0, 1e30, False
+
+    steps = np.array([0.10, 0.03], dtype=np.float64)
+    for si in range(len(steps)):
+        st = steps[si]
+        for d_sign in (-1.0, 1.0):
+            cand = ba0 + d_sign * st
+            _, _, mse, ok = _ces_1step_nb(y, m, sea_code, variant, cand, ba1, bb0, bb1, huber_k, 0.0, n)
+            if ok and mse < best_mse:
+                best_mse = mse
+                ba0 = cand
+        for d_sign in (-1.0, 1.0):
+            cand = ba1 + d_sign * st
+            _, _, mse, ok = _ces_1step_nb(y, m, sea_code, variant, ba0, cand, bb0, bb1, huber_k, 0.0, n)
+            if ok and mse < best_mse:
+                best_mse = mse
+                ba1 = cand
+        if sea_code >= 2:
+            for d_sign in (-1.0, 1.0):
+                cand = bb0 + d_sign * st
+                if 0.0 <= cand <= 0.90:
+                    _, _, mse, ok = _ces_1step_nb(y, m, sea_code, variant, ba0, ba1, cand, bb1, huber_k, 0.0, n)
+                    if ok and mse < best_mse:
+                        best_mse = mse
+                        bb0 = cand
+
+    bar = 0.0
+    if use_ar:
+        ar_grid = np.array([-0.35, -0.18, 0.0, 0.18, 0.35, 0.55], dtype=np.float64)
+        for ai in range(len(ar_grid)):
+            phi = ar_grid[ai]
+            _, _, mse, ok = _ces_1step_nb(y, m, sea_code, variant, ba0, ba1, bb0, bb1, huber_k, phi, n)
+            if ok and mse < best_mse:
+                best_mse = mse
+                bar = phi
+    return ba0, ba1, bb0, bb1, bar, best_mse, True
+
+
+def build_ces_streaming_engine(
+    y: np.ndarray,
+    m_decl: int,
+    model: str = "Z",
+    q_rule: str = "split_exact_capped",
+    discount: float = 0.85,
+    eta: float = 1.5,
+) -> _OnlineConformalHedge:
+    """Build pure Complex Exponential Smoothing (N/S/P/F/Z) streaming engine with causal Hedge calibration."""
+    arr = np.asarray(y, dtype=np.float64).ravel()
+    n = len(arr)
+    mode_u = str(model).strip().upper()
+    m_use = _detect_season(arr, int(m_decl)) if mode_u != "N" else 1
+    m_sup = _detect_super_season(arr, m_use) if (mode_u == "Z" and m_use > 1) else 1
+    mh = max(650, 2 * max(m_use, m_sup, 1) + 40)
+
+    experts: list[_StreamExpert] = [
+        _StreamExpert("sticky_rw", q_rule=q_rule, max_hist=mh, win=200),
+        _StreamExpert("sticky_rw", q_rule=q_rule, max_hist=mh, win=60),
+        _StreamExpert("rw_vol", q_rule=q_rule, max_hist=mh, lam_v=0.12),
+    ]
+
+    if mode_u in ("Z", "N"):
+        experts.extend([
+            _StreamExpert("ces_1step", q_rule=q_rule, max_hist=mh, m=1, sea_code=0, variant=0, huber_k=0.0, use_ar=False),
+            _StreamExpert("ces_1step", q_rule=q_rule, max_hist=mh, m=1, sea_code=0, variant=0, huber_k=5.0, use_ar=True),
+            _StreamExpert("ces_1step", q_rule=q_rule, max_hist=mh, m=1, sea_code=0, variant=1, huber_k=5.0, use_ar=True),
+        ])
+        if float(np.min(arr)) > 0.0:
+            experts.append(
+                _StreamExpert("ces_1step", q_rule=q_rule, max_hist=mh, m=1, sea_code=0, variant=0, huber_k=5.0, use_ar=True, transform="log")
+            )
+        elif float(np.min(arr)) >= 0.0:
+            experts.append(
+                _StreamExpert("ces_1step", q_rule=q_rule, max_hist=mh, m=1, sea_code=0, variant=0, huber_k=5.0, use_ar=True, transform="sqrt")
+            )
+
+    if m_use > 1 and n >= 2 * m_use + 4:
+        if mode_u in ("Z", "S"):
+            experts.append(_StreamExpert("ces_1step", q_rule=q_rule, max_hist=mh, m=m_use, sea_code=1, variant=0, huber_k=5.0, use_ar=True))
+        if mode_u in ("Z", "P"):
+            experts.extend([
+                _StreamExpert("ces_1step", q_rule=q_rule, max_hist=mh, m=m_use, sea_code=2, variant=0, huber_k=0.0, use_ar=False),
+                _StreamExpert("ces_1step", q_rule=q_rule, max_hist=mh, m=m_use, sea_code=2, variant=0, huber_k=5.0, use_ar=True),
+                _StreamExpert("ces_phase", q_rule=q_rule, max_hist=mh, m=m_use, sea_code=2),
+            ])
+            if float(np.min(arr)) > 0.0:
+                experts.append(
+                    _StreamExpert("ces_1step", q_rule=q_rule, max_hist=mh, m=m_use, sea_code=2, variant=0, huber_k=5.0, use_ar=True, transform="log")
+                )
+        if mode_u in ("Z", "F") and n >= 3 * m_use + 4:
+            experts.append(_StreamExpert("ces_1step", q_rule=q_rule, max_hist=mh, m=m_use, sea_code=3, variant=0, huber_k=5.0, use_ar=True))
+
+    if m_sup > 1 and n >= 2 * m_sup + 4 and mode_u == "Z":
+        experts.extend([
+            _StreamExpert("ces_1step", q_rule=q_rule, max_hist=mh, m=m_sup, sea_code=2, variant=0, huber_k=5.0, use_ar=True),
+            _StreamExpert("ces_phase", q_rule=q_rule, max_hist=mh, m=m_sup, sea_code=2),
         ])
 
     if float(np.min(arr)) >= 0.0 and float(np.mean(arr <= 1e-12)) >= 0.08:

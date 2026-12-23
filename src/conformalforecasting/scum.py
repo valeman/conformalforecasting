@@ -341,10 +341,16 @@ def _ces_core_nb(
             s0_buf[j] -= sm
             s1_buf[j] = 0.0
 
-    # Warm-up length
+    # Warm-up length and recent-tail evaluation window for non-stationary regime selection
     t_warm = max(2 * m_eff if sea_code > 0 else 8, 10)
     if t_warm >= n - 2:
         t_warm = max(2, n // 3)
+    tail_span = n // 2 if (n // 2) < 180 else 180
+    t_eval = n - tail_span
+    if t_eval < t_warm:
+        t_eval = t_warm
+    if t_eval >= n - 2:
+        t_eval = t_warm
     n_rec_max = max(0, n - H - t_warm + 1) if H > 0 else 0
     z_mat = np.empty((max(n_rec_max, 1), max(H, 1)), dtype=np.float64)
     f_mat = np.empty((max(n_rec_max, 1), max(H, 1)), dtype=np.float64)
@@ -391,7 +397,8 @@ def _ces_core_nb(
                     if not np.isfinite(fk) or abs(fk) > hard_cap:
                         return f_out, z_mat, f_mat, sc_hist, 0, sc_cur, t_warm, 1e30, False
                     f_mat[rec_i, k] = fk
-                    z_mat[rec_i, k] = (y[t + k] - fk) / sc_cur
+                    zv = (y[t + k] - fk) / sc_cur
+                    z_mat[rec_i, k] = 15.0 if zv > 15.0 else (-15.0 if zv < -15.0 else zv)
                     if variant == 0:
                         ln = lf + a1 * cf
                         cn = (1.0 - a0) * cf
@@ -409,7 +416,8 @@ def _ces_core_nb(
                     if not np.isfinite(fk) or abs(fk) > hard_cap:
                         return f_out, z_mat, f_mat, sc_hist, 0, sc_cur, t_warm, 1e30, False
                     f_mat[rec_i, k] = fk
-                    z_mat[rec_i, k] = (y[t + k] - fk) / sc_cur
+                    zv = (y[t + k] - fk) / sc_cur
+                    z_mat[rec_i, k] = 15.0 if zv > 15.0 else (-15.0 if zv < -15.0 else zv)
                     if variant == 0:
                         ln = l_sim[idx] + a1 * c_sim[idx]
                         cn = (1.0 - a0) * c_sim[idx]
@@ -430,7 +438,8 @@ def _ces_core_nb(
                     if not np.isfinite(fk) or abs(fk) > hard_cap:
                         return f_out, z_mat, f_mat, sc_hist, 0, sc_cur, t_warm, 1e30, False
                     f_mat[rec_i, k] = fk
-                    z_mat[rec_i, k] = (y[t + k] - fk) / sc_cur
+                    zv = (y[t + k] - fk) / sc_cur
+                    z_mat[rec_i, k] = 15.0 if zv > 15.0 else (-15.0 if zv < -15.0 else zv)
                     if variant == 0:
                         ln = lf + a1 * cf
                         cn = (1.0 - a0) * cf
@@ -458,7 +467,7 @@ def _ces_core_nb(
             return f_out, z_mat, f_mat, sc_hist, 0, sc_cur, t_warm, 1e30, False
 
         e = y[t] - mu
-        if t >= t_warm:
+        if t >= t_eval:
             loss_1 += e * e
             n_loss += 1
 
@@ -813,19 +822,35 @@ class ConformalAutoCES(_ConformalAutoBase):
         max_history: int = 730,
         nonnegative: bool = False,
         seasonal_period: int | None = None,
+        conformal_rule: str = "split_exact_capped",
     ):
         super().__init__(alpha=alpha, max_history=max_history, nonnegative=nonnegative)
         self.season_length = season_length
         self.model = model
         self.seasonal_period = seasonal_period
+        self.conformal_rule = str(conformal_rule)
         self.selected_model_: str = "N"
+        self._stream: Any = None
 
     def _effective_m(self) -> int:
         m = self.season_length if self.seasonal_period is None else self.seasonal_period
         return max(1, int(m))
 
+    def _ensure_stream(self) -> Any:
+        if self._stream is None:
+            from conformalforecasting._streaming_engines import build_ces_streaming_engine
+
+            self._stream = build_ces_streaming_engine(
+                np.asarray(self._history, dtype=np.float64),
+                self._effective_m(),
+                model=self.model,
+                q_rule=self.conformal_rule,
+            )
+        return self._stream
+
     def fit(self, y: np.ndarray, X: np.ndarray | None = None) -> "ConformalAutoCES":
         super().fit(y, X=X)
+        self._stream = None
         y_arr = np.asarray(self._history, dtype=np.float64)
         y_w = y_arr[-self.max_history :] if len(y_arr) > self.max_history else y_arr
         if len(y_w) >= 12:
@@ -833,6 +858,22 @@ class ConformalAutoCES(_ConformalAutoBase):
             self.selected_model_ = sel
         else:
             self.selected_model_ = "N"
+        return self
+
+    def _forecast(self, prefix: np.ndarray, alphas: tuple[float, ...]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        return self._ensure_stream().forecast_batch(prefix, alphas, nonnegative=self.nonnegative)
+
+    def _learn(self, values: np.ndarray) -> None:
+        super()._learn(values)
+        if self._stream is not None:
+            self._stream.learn_batch(values)
+
+    def update(self, values: np.ndarray | float) -> "ConformalAutoCES":
+        self._check()
+        vals = _series(values, "values")
+        self._history.extend(vals.tolist())
+        if self._stream is not None:
+            self._stream.learn_batch(vals)
         return self
 
     def _forecast_quantiles_impl(self, y: np.ndarray, h: int, qs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

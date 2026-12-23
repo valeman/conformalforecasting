@@ -1455,8 +1455,14 @@ class ConformalAutoETS(_Univariate):
                 _ETSExpert("ets", m=m, err_t=0, tr_t=2, sea_t=1 if m > 1 else 0, transform="log"),
             ]
         elif sm == "stlf":
-            cands = [_ETSExpert("stlf", m=m, log_space=False), _ETSExpert("stlf", m=m, log_space=True)]
-            if m <= 1:
+            if m > 1:
+                cands = [
+                    _ETSExpert("stlf", m=m, log_space=False),
+                    _ETSExpert("stlf", m=m, log_space=True),
+                    _ETSExpert("ets", m=1, err_t=0, tr_t=2, sea_t=0, use_ar=True),
+                    _ETSExpert("rw_vol"),
+                ]
+            else:
                 cands = [_ETSExpert("ets", m=1, err_t=0, tr_t=2, sea_t=0, use_ar=True)]
         elif sm == "mstl":
             sp = getattr(self, "seasonal_periods", None)
@@ -1470,6 +1476,8 @@ class ConformalAutoETS(_Univariate):
                 cands = [
                     _ETSExpert("mstl", periods=periods, log_space=False),
                     _ETSExpert("mstl", periods=periods, log_space=True),
+                    _ETSExpert("ets", m=1, err_t=0, tr_t=2, sea_t=0, use_ar=True),
+                    _ETSExpert("rw_vol"),
                 ]
             else:
                 cands = [
