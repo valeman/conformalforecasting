@@ -419,14 +419,17 @@ def _fit_generic_residual_stack(
     extra_cols.append(np.ones((n_rows, 1)))
     X_base = np.hstack(extra_cols)
 
-    # Nonlinear Random Fourier Features on shift-invariant lag vector
-    rng = np.random.default_rng(seed)
-    n_rff = min(rff_features, max(8, n_rows // 4))
-    W_rff = rng.normal(0.0, 0.5 / math.sqrt(max(1, L)), size=(L, n_rff))
-    b_rff = rng.uniform(0.0, 2.0 * math.pi, size=(1, n_rff))
-    Phi = math.sqrt(2.0 / max(1, n_rff)) * np.cos(X_lin @ W_rff + b_rff)
-
-    Z = np.hstack([X_base, Phi])  # (n_rows, D)
+    # Nonlinear Random Fourier Features on shift-invariant lag vector (skip when rff_features <= 0)
+    n_rff = min(rff_features, max(8, n_rows // 4)) if rff_features > 0 else 0
+    if n_rff > 0:
+        rng = np.random.default_rng(seed)
+        W_rff = rng.normal(0.0, 0.5 / math.sqrt(max(1, L)), size=(L, n_rff))
+        b_rff = rng.uniform(0.0, 2.0 * math.pi, size=(1, n_rff))
+        Phi = math.sqrt(2.0 / max(1, n_rff)) * np.cos(X_lin @ W_rff + b_rff)
+        Z = np.hstack([X_base, Phi])  # (n_rows, D)
+    else:
+        W_rff = b_rff = None
+        Z = X_base
     D = Z.shape[1]
 
     # Exponential forgetting weights
@@ -436,7 +439,8 @@ def _fit_generic_residual_stack(
     Yw = Y_mat * sw[:, None]
 
     pen = np.full(D, ridge, dtype=np.float64)
-    pen[X_base.shape[1] :] = ridge * 4.0
+    if n_rff > 0:
+        pen[X_base.shape[1] :] = ridge * 4.0
     pen[X_base.shape[1] - 1] = 1e-4  # bias term
     A = Zw.T @ Zw + np.diag(pen)
 
@@ -457,7 +461,8 @@ def _fit_generic_residual_stack(
         cs2 = np.array([[rn[n - 2 * season_period]]], dtype=np.float64) - c_anchor
         cur_cols.extend([cs1, cs2])
     cur_cols.append(np.ones((1, 1)))
-    cur_cols.append(math.sqrt(2.0 / max(1, n_rff)) * np.cos(x_cur @ W_rff + b_rff))
+    if n_rff > 0:
+        cur_cols.append(math.sqrt(2.0 / max(1, n_rff)) * np.cos(x_cur @ W_rff + b_rff))
     z_cur = np.hstack(cur_cols)
     fore_inc = np.clip((z_cur @ W_out)[0], -8.0, 8.0)
     fore = (float(c_anchor[0, 0]) + fore_inc) * scale
@@ -737,13 +742,19 @@ class ConformalNBEATS:
 
     def _refresh_stream_cache(self, y: np.ndarray) -> tuple[float, float, float, float, float, float]:
         """Full 3-stack analytical solve + cache EXACT Stack 1/2/3 parameters for zero-loss O(1) intermediate steps."""
-        pt, comps = self._decompose_and_forecast(y, horizon=1, return_cache=True)
+        use_fast_cache = int(self.cfg.stream_refit_every) > 1
+        pt, comps = self._decompose_and_forecast(y, horizon=1, return_cache=use_fast_cache)
         p_full = float(pt[0])
         p_ts = float(comps["base_ts"][0])
         p_gen = p_ts + float(comps["generic"][0])
         p_b = float(comps["pt_basis"][0])
         p_l = float(comps["pt_local"][0])
         p_n = float(comps["pt_naive"][0])
+
+        if not use_fast_cache:
+            self._stream_steps_since_refit = 0
+            self._last_shock = False
+            return p_full, p_ts, p_gen, p_b, p_l, p_n
 
         self._cached_s2 = comps["s2_state"]
         self._cached_n_refit = len(y)
@@ -1367,6 +1378,11 @@ class ConformalNHITS:
         p_l = float(comps["pt_local"][0])
         p_n = float(comps["pt_naive"][0])
 
+        if int(self.cfg.stream_refit_every) <= 1:
+            self._stream_steps_since_refit = 0
+            self._last_shock = False
+            return p_full, p_ts, p_gen, p_h, p_l, p_n
+
         y_w = y[-min(len(y), self.cfg.max_lookback) :]
         m0 = self._periods[0] if self._periods else 0
         if m0 >= 2 and len(y_w) >= 2 * m0:
@@ -1603,6 +1619,19 @@ def _forecast_via_quantiles(model, h: int = 1, alpha=None, level=None) -> Foreca
         for a in alphas:
             if not 0.0 < a < 1.0:
                 raise ValueError(f"alpha must be strictly in (0, 1), got {a}.")
+
+    if h_int == 1 and hasattr(model, "predict_interval"):
+        pt_1 = float(model.predict())
+        iv = np.empty((1, 2, len(alphas)), dtype=np.float64)
+        for k, a in enumerate(alphas):
+            lo_k, hi_k = model.predict_interval(alpha=float(a))
+            iv[0, 0, k] = min(float(lo_k), pt_1)
+            iv[0, 1, k] = max(float(hi_k), pt_1)
+        return ForecastResult(
+            predictions=np.array([pt_1], dtype=np.float64),
+            intervals=iv[:, :, 0] if single else iv,
+            alphas=alphas,
+        )
 
     q_set = sorted({0.5} | {round(a / 2.0, 12) for a in alphas} | {round(1.0 - a / 2.0, 12) for a in alphas})
     out = model.predict_quantiles(horizon=h_int, quantiles=tuple(q_set))
