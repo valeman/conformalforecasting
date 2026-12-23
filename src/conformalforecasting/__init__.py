@@ -79,6 +79,12 @@ from conformalforecasting.nbeats import (
     ConformalNHITS,
     ConformalNHITSConfig,
 )
+from conformalforecasting.mssa import (
+    ConformalMSSA,
+    ConformalSSA,
+    MSSAForecastResult,
+    MSSAImputeResult,
+)
 from conformalforecasting.panel import ConformalForecast
 from conformalforecasting.scum import ConformalAutoCES, ConformalSCUM
 
@@ -134,4 +140,9 @@ __all__ = [
     "ConformalNBEATSConfig",
     "ConformalNHITS",
     "ConformalNHITSConfig",
+    # Conformal Singular Spectrum Analysis family (Univariate & Multivariate SSA, pure NumPy)
+    "ConformalMSSA",
+    "ConformalSSA",
+    "MSSAForecastResult",
+    "MSSAImputeResult",
 ]
