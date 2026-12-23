@@ -85,6 +85,15 @@ from conformalforecasting.mssa import (
     MSSAForecastResult,
     MSSAImputeResult,
 )
+from conformalforecasting.causal_audit import (
+    CausalAuditCheck,
+    CausalConformalCertificate,
+    audit_batch_counterfactual,
+    audit_calibration_causality,
+    audit_martingale_impossibility,
+    audit_prefix_causality,
+    certify_causal_conformal,
+)
 from conformalforecasting.panel import ConformalForecast
 from conformalforecasting.scum import ConformalAutoCES, ConformalSCUM
 
@@ -145,4 +154,12 @@ __all__ = [
     "ConformalSSA",
     "MSSAForecastResult",
     "MSSAImputeResult",
+    # Causal Conformal Forecasting certification & temporal leakage audit suite
+    "CausalAuditCheck",
+    "CausalConformalCertificate",
+    "audit_prefix_causality",
+    "audit_batch_counterfactual",
+    "audit_martingale_impossibility",
+    "audit_calibration_causality",
+    "certify_causal_conformal",
 ]
