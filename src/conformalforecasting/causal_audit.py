@@ -66,21 +66,24 @@ class CausalAuditCheck:
 
 @dataclass(frozen=True)
 class CausalConformalCertificate:
-    """Black-box temporal causality and conformal validity certificate."""
+    """Black-box temporal causality and conformal validity audit report."""
 
     certified: bool
     checks: Mapping[str, CausalAuditCheck] = field(default_factory=dict)
     max_prefix_diff: float | None = None
     max_batch_diff: float | None = None
+    batch_pair_diff: float | None = None
+    batch_ref_diff: float | None = None
     martingale_mae: float | None = None
     martingale_naive_mae: float | None = None
     martingale_corr: float | None = None
+    martingale_mds_z: float | None = None
     martingale_p_value: float | None = None
     calibration_max_diff: float | None = None
     calibration_coverage: float | None = None
 
     def summary(self) -> str:
-        status = "CERTIFIED CAUSAL" if self.certified else "LEAKAGE / FAILURE DETECTED"
+        status = "NO VIOLATION DETECTED (SCOPED AUDIT PASS)" if self.certified else "LEAKAGE / FAILURE DETECTED"
         lines = [f"CausalConformalCertificate: {status}"]
         for key, chk in self.checks.items():
             mark = "PASS" if chk.passed else "FAIL"
@@ -94,9 +97,12 @@ class CausalConformalCertificate:
             "certified": bool(self.certified),
             "max_prefix_diff": self.max_prefix_diff,
             "max_batch_diff": self.max_batch_diff,
+            "batch_pair_diff": self.batch_pair_diff,
+            "batch_ref_diff": self.batch_ref_diff,
             "martingale_mae": self.martingale_mae,
             "martingale_naive_mae": self.martingale_naive_mae,
             "martingale_corr": self.martingale_corr,
+            "martingale_mds_z": self.martingale_mds_z,
             "martingale_p_value": self.martingale_p_value,
             "calibration_max_diff": self.calibration_max_diff,
             "calibration_coverage": self.calibration_coverage,
@@ -137,6 +143,21 @@ def _max_abs_diff(a: np.ndarray, b: np.ndarray) -> float:
     if not (np.all(np.isfinite(a)) and np.all(np.isfinite(b))):
         return float("inf")
     return float(np.max(np.abs(a - b)))
+
+
+def _binomial_two_sided_p(k: int, n: int) -> float:
+    """Exact two-sided Binomial(n, 0.5) p-value using math.comb (zero external deps)."""
+    if n <= 0:
+        return 1.0
+    tail = min(k, n - k)
+    denom = float(2**n) if n <= 1000 else None
+    if denom is not None:
+        p_one = sum(math.comb(n, i) for i in range(tail + 1)) / denom
+    else:
+        # Normal approximation with continuity correction for very large n
+        z = (abs(k - 0.5 * n) - 0.5) / (0.5 * math.sqrt(n))
+        p_one = _normal_sf(max(0.0, z))
+    return min(1.0, 2.0 * p_one)
 
 
 def _normal_sf(z: float) -> float:
@@ -327,31 +348,35 @@ def audit_martingale_impossibility(
 
     std_pred = float(np.std(pred_inc))
     std_true = float(np.std(true_inc))
-    if std_pred < 1e-12 or std_true < 1e-12:
-        corr = 0.0
-        p_corr = 1.0
-    else:
-        corr = float(np.corrcoef(pred_inc, true_inc)[0, 1])
-        corr_clip = max(-0.999999, min(0.999999, corr))
-        z_corr = corr_clip * math.sqrt(n_origins - 2) / math.sqrt(max(1e-12, 1.0 - corr_clip * corr_clip))
-        p_corr = _normal_sf(z_corr) if corr > 0.0 else 1.0
+    corr = float(np.corrcoef(pred_inc, true_inc)[0, 1]) if (std_pred >= 1e-12 and std_true >= 1e-12) else 0.0
 
-    diff_ae = np.abs(y_true - y_prev) - np.abs(y_true - preds)
-    mean_gain = float(np.mean(diff_ae))
-    sd_gain = float(np.std(diff_ae, ddof=1))
-    if sd_gain < 1e-12:
-        p_mae = 1.0 if mean_gain <= 0.0 else 0.0
+    # Exact finite-sample martingale-difference tests (immune to Dickey-Fuller / Stambaugh
+    # endogenous-regressor bias from sample-mean centering in Pearson r):
+    # Conditionally on F_{t-1}, sign(pred_inc_t) in {-1,+1} is fixed and true_inc_t ~ N(0,1),
+    # so W_t = sign(pred_inc_t) * true_inc_t ~ i.i.d. N(0,1) EXACTLY under H0 for any
+    # F_{t-1}-measurable forecaster, and I{sign(pred_inc_t)==sign(true_inc_t)} ~ i.i.d. Bern(0.5).
+    nz = np.abs(pred_inc) > 1e-12
+    k_nz = int(np.sum(nz))
+    if k_nz == 0:
+        mds_z = 0.0
+        p_mds = 1.0
+        p_sign = 1.0
+        dir_acc = 50.0
     else:
-        t_gain = mean_gain / (sd_gain / math.sqrt(n_origins))
-        p_mae = _normal_sf(t_gain) if mean_gain > 0.0 else 1.0
+        signs = np.sign(pred_inc[nz])
+        eps_nz = true_inc[nz]
+        mds_z = float(np.sum(signs * eps_nz) / math.sqrt(k_nz))
+        p_mds = min(1.0, 2.0 * _normal_sf(abs(mds_z)))  # two-sided: catches + and - leaks
+        n_hits = int(np.sum(signs == np.sign(eps_nz)))
+        p_sign = _binomial_two_sided_p(n_hits, k_nz)
+        dir_acc = float(100.0 * n_hits / k_nz)
 
-    p_combined = min(1.0, 2.0 * min(p_corr, p_mae))
+    p_combined = min(1.0, 2.0 * min(p_mds, p_sign))
     passed = p_combined >= alpha_test
 
-    dir_acc = float(np.mean(np.sign(pred_inc) == np.sign(true_inc)) * 100.0) if std_pred >= 1e-12 else 50.0
     detail = (
         f"MAE={mae_model:.4f} vs naive={mae_naive:.4f} (Bayes={_SQRT_2_OVER_PI:.4f}), "
-        f"corr={corr:+.4f}, DirAcc={dir_acc:.1f}%, p={p_combined:.3e}."
+        f"T_MDS={mds_z:+.3f} (K'={k_nz}), corr={corr:+.4f}, DirAcc={dir_acc:.1f}%, p={p_combined:.3e}."
     )
     chk = CausalAuditCheck(
         name="martingale_impossibility",
@@ -364,8 +389,10 @@ def audit_martingale_impossibility(
         "mae": mae_model,
         "naive_mae": mae_naive,
         "corr": corr,
+        "mds_z": mds_z,
         "p_value": p_combined,
         "dir_acc": dir_acc,
+        "k_nonzero": float(k_nz),
     }
 
 
@@ -533,9 +560,12 @@ def certify_causal_conformal(
     checks: dict[str, CausalAuditCheck] = {}
     max_prefix_diff: float | None = None
     max_batch_diff: float | None = None
+    batch_pair_diff: float | None = None
+    batch_ref_diff: float | None = None
     mart_mae: float | None = None
     mart_naive_mae: float | None = None
     mart_corr: float | None = None
+    mart_mds_z: float | None = None
     mart_p: float | None = None
     cal_max_diff: float | None = None
     cal_cov: float | None = None
@@ -549,6 +579,12 @@ def certify_causal_conformal(
         chk = audit_batch_counterfactual(predict_batch, tol=batch_tol, seed=seed)
         checks[chk.name] = chk
         max_batch_diff = chk.statistic
+        # Extract pair vs reference diff from detail cleanly
+        import re as _re
+        _m_pair = _re.search(r"Row-0 shift=([0-9.eE+-]+|inf)", chk.detail)
+        _m_ref = _re.search(r"vs-single-row diff=([0-9.eE+-]+|inf)", chk.detail)
+        batch_pair_diff = float(_m_pair.group(1)) if _m_pair else max_batch_diff
+        batch_ref_diff = float(_m_ref.group(1)) if _m_ref else 0.0
 
     if predict_origins is not None:
         chk, stats = audit_martingale_impossibility(
@@ -561,6 +597,7 @@ def certify_causal_conformal(
         mart_mae = stats["mae"]
         mart_naive_mae = stats["naive_mae"]
         mart_corr = stats["corr"]
+        mart_mds_z = stats.get("mds_z")
         mart_p = stats["p_value"]
 
     if predict_intervals is not None:
@@ -581,9 +618,12 @@ def certify_causal_conformal(
         checks=checks,
         max_prefix_diff=max_prefix_diff,
         max_batch_diff=max_batch_diff,
+        batch_pair_diff=batch_pair_diff,
+        batch_ref_diff=batch_ref_diff,
         martingale_mae=mart_mae,
         martingale_naive_mae=mart_naive_mae,
         martingale_corr=mart_corr,
+        martingale_mds_z=mart_mds_z,
         martingale_p_value=mart_p,
         calibration_max_diff=cal_max_diff,
         calibration_coverage=cal_cov,
