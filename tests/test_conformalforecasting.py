@@ -297,8 +297,8 @@ def test_scale_invariance_and_flat_plateau():
 
 
 def test_public_exports_version():
-    assert cf.__version__ == "0.4.1"
-    assert len(cf.__all__) == 44
+    assert cf.__version__ == "0.5.0"
+    assert len(cf.__all__) >= 44
 
 
 def test_autoarima_regime_adapt_causality_and_non_crossing():

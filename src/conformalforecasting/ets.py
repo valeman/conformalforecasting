@@ -481,10 +481,10 @@ def _tbats_prefix_nb(y_pre, S1, S2, K1, K2, mu0, sd0, flr, sc_init, lv):
 
 @_njit(cache=True, error_model="numpy")
 def _ets_fit_refined_nb(y, m, err_t, tr_t, sea_t, huber_k, use_ar):
-    a_grid = np.array([0.03, 0.15, 0.40, 0.72, 0.96])
-    b_grid = np.array([0.02, 0.15]) if tr_t > 0 else np.array([0.0])
-    g_grid = np.array([0.03, 0.22]) if (sea_t > 0 and m > 1) else np.array([0.0])
-    p_grid = np.array([0.84, 0.95]) if (tr_t == 2 or tr_t == 4) else np.array([1.0])
+    a_grid = np.array([0.03, 0.15, 0.30, 0.50, 0.72, 0.92])
+    b_grid = np.array([0.01, 0.05, 0.15]) if tr_t > 0 else np.array([0.0])
+    g_grid = np.array([0.03, 0.15, 0.35, 0.60, 0.85]) if (sea_t > 0 and m > 1) else np.array([0.0])
+    p_grid = np.array([0.85, 0.95, 0.98]) if (tr_t == 2 or tr_t == 4) else np.array([1.0])
 
     best_loss = 1e30
     ba, bb, bg, bp = 0.25, 0.0, 0.0, 1.0
@@ -1448,10 +1448,16 @@ class ConformalAutoETS(_Univariate):
                 _ETSExpert("ets", m=1, err_t=0, tr_t=2, sea_t=0, transform="log"),
             ]
         elif sm == "hw_add":
-            cands = [_ETSExpert("ets", m=m, err_t=0, tr_t=2, sea_t=1 if m > 1 else 0, use_ar=True)]
+            cands = [
+                _ETSExpert("ets", m=m, err_t=0, tr_t=1, sea_t=1 if m > 1 else 0),
+                _ETSExpert("ets", m=m, err_t=0, tr_t=2, sea_t=1 if m > 1 else 0),
+                _ETSExpert("ets", m=m, err_t=0, tr_t=2, sea_t=1 if m > 1 else 0, use_ar=True),
+            ]
         elif sm == "hw_mult":
             cands = [
+                _ETSExpert("ets", m=m, err_t=1, tr_t=1, sea_t=2 if m > 1 else 0),
                 _ETSExpert("ets", m=m, err_t=1, tr_t=2, sea_t=2 if m > 1 else 0),
+                _ETSExpert("ets", m=m, err_t=0, tr_t=1, sea_t=1 if m > 1 else 0, transform="log"),
                 _ETSExpert("ets", m=m, err_t=0, tr_t=2, sea_t=1 if m > 1 else 0, transform="log"),
             ]
         elif sm == "stlf":
